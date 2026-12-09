@@ -220,7 +220,11 @@ def stix_create_counts(pathfile, is_bkg=False,time_arr=None,date_range=None,corr
         except:
             data_time = Time(header['DATE-BEG']) + TimeDelta(data['time'] * u.s)+TimeDelta(earth_sc_delay * u.s)
         data_time = np.array([t.datetime for t in data_time])
+        # rate control regime per time bin; > 0 means the attenuator is in
+        rcr = np.asarray(data["rcr"]).astype(int) if "rcr" in data.colnames else np.zeros(len(data_time), dtype=int)
 
+
+        rcr = _align_rcr_to_counts(rcr, data_time, np.asarray(data_counts_per_sec), np.asarray(mean_energy))
 
         if(date_range):
             date_range=[datetime.strptime(x,std_date_fmt) for x in date_range]
@@ -229,6 +233,7 @@ def stix_create_counts(pathfile, is_bkg=False,time_arr=None,date_range=None,corr
             print("shapes",np.shape(d_idx),np.shape(data_time),np.shape(data_counts_per_sec))
             data_time=data_time[np.where(d_idx)[0]]
             data_counts_per_sec = data_counts_per_sec[np.where(d_idx)[0],:]
+            rcr = rcr[np.where(d_idx)[0]]
 
         
 
@@ -239,7 +244,8 @@ def stix_create_counts(pathfile, is_bkg=False,time_arr=None,date_range=None,corr
         return_dict = {"time":data_time,
                    "counts_per_sec":data_counts_per_sec,
                    "energy_bins":energies,
-                   "mean_energy":mean_energy}
+                   "mean_energy":mean_energy,
+                   "rcr":rcr}
     return return_dict
 
 
@@ -344,6 +350,7 @@ def stix_combine_counts(allcounts,force=False):
     if(same_energy_bins):
         new_time = []
         new_cts_per_sec = []
+        new_rcr = []
         energy_bins = allcounts[0]["energy_bins"]
         mean_e = allcounts[0]["mean_energy"]
         for i in range(len(allcounts)):
@@ -353,6 +360,7 @@ def stix_combine_counts(allcounts,force=False):
                 if(len(new_time)==0 or (time_[t]>new_time[-1])):
                     new_time.append(time_[t])
                     new_cts_per_sec.append(cts_["counts_per_sec"][t,:])
+                    new_rcr.append(cts_["rcr"][t] if "rcr" in cts_ else 0)
 
 
 
@@ -361,6 +369,7 @@ def stix_combine_counts(allcounts,force=False):
         "energy_bins":energy_bins,
         "mean_energy":mean_e,
         "counts_per_sec":np.array(new_cts_per_sec),
+        "rcr":np.array(new_rcr),
         }
         if("background" in allcounts[0].keys()):
             new_cts_obj["background"]=allcounts[0]["background"]
@@ -371,6 +380,7 @@ def stix_combine_counts(allcounts,force=False):
 
         new_time = []
         new_cts_per_sec = []
+        new_rcr = []
 
         max_echannels  = np.min([len(ac["energy_bins"]) for ac in allcounts])
         energy_bins = allcounts[0]["energy_bins"][:max_echannels]
@@ -382,14 +392,68 @@ def stix_combine_counts(allcounts,force=False):
                 if(len(new_time)==0 or (time_[t]>new_time[-1])):
                     new_time.append(time_[t])
                     new_cts_per_sec.append(cts_["counts_per_sec"][t,:max_echannels])
+                    new_rcr.append(cts_["rcr"][t] if "rcr" in cts_ else 0)
         new_cts_obj={
         "time":new_time,
         "energy_bins":energy_bins,
         "mean_energy":mean_e,
         "counts_per_sec":np.array(new_cts_per_sec),
+        "rcr":np.array(new_rcr),
         }
         if("background" in allcounts[0].keys()):
             new_cts_obj["background"]=allcounts[0]["background"]
         return new_cts_obj
     else:
         print("[!] Error! No return: exception cases for energy bins inconsistency are still under development")
+
+
+RCR_ALIGN_WINDOW_S = 90
+
+
+def _align_rcr_to_counts(rcr, time, counts_per_sec, mean_energy):
+    """Moves each attenuator change in `rcr` to where the counts show it.
+    The recorded RCR change time is known to be inaccurate; the official SSW
+    code does the same correction (stx_convert_spectrogram2ospex, "TEMPORARY
+    FIX ... ECMD 2022-Jun-27": move each recorded change to the closest large
+    jump in the counts). In the L1 spectrogram product it can be off by tens
+    of seconds (2022-09-29 X1: flag in 33 s and out 22 s early, while the
+    Data Center quicklook rcr matches the counts).
+    Each change moves to the biggest drop (insertion) or jump (removal) of
+    the <12 keV rate within +-RCR_ALIGN_WINDOW_S, if that step is at least a
+    factor 2; otherwise it is left alone."""
+    # ponytail: biggest step in a fixed window on the summed <12 keV rate;
+    # SSW uses an absolute count-difference threshold and the nearest jump.
+    rcr = np.asarray(rcr).copy()
+    raw = rcr.copy()
+    low = np.nansum(counts_per_sec[:, mean_energy < 12], axis=1)
+    secs = np.array([(t - time[0]).total_seconds() for t in time])
+    for i in np.where(np.diff(raw) != 0)[0] + 1:  # i = first bin of the new state
+        inserting = raw[i] > raw[i - 1]
+        near = np.where(np.abs(secs - secs[i]) <= RCR_ALIGN_WINDOW_S)[0]
+        near = near[near > 0]
+        if not len(near):
+            continue
+        ratio = low[near] / np.maximum(low[near - 1], 1)
+        k = near[np.argmin(ratio)] if inserting else near[np.argmax(ratio)]
+        step = ratio.min() if inserting else ratio.max()
+        if not (step <= 0.5 if inserting else step >= 2):
+            continue
+        if k > i:
+            rcr[i:k] = raw[i - 1]  # old state lasts until the real step
+        elif k < i:
+            rcr[k:i] = raw[i]  # new state starts at the real step
+    return rcr
+
+
+def stix_attenuator_periods(counts):
+    """(start, end) time pairs where the attenuator is in (rcr > 0), from a
+    stix_create_counts/stix_combine_counts dict. Each period ends at the
+    first time bin after it (or the last bin, at the end of the data).
+    Empty when the dict has no "rcr" (e.g. made before it was added)."""
+    rcr = np.asarray(counts.get("rcr", []))
+    time = np.asarray(counts["time"])
+    if len(rcr) != len(time) or not np.any(rcr > 0):
+        return []
+    edges = np.diff(np.concatenate([[0], (rcr > 0).astype(int), [0]]))
+    starts, ends = np.where(edges == 1)[0], np.where(edges == -1)[0]
+    return [(time[a], time[min(b, len(time) - 1)]) for a, b in zip(starts, ends)]

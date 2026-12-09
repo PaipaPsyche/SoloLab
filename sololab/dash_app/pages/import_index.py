@@ -59,7 +59,7 @@ layout = dbc.Container(
                     _import_card(
                         "EPD",
                         "/import/epd",
-                        "Download EPT electron/proton flux for a given day.",
+                        "Download EPT, HET or STEP electron/proton flux for a given day.",
                     ),
                     md=3,
                     className="mb-3",

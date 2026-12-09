@@ -14,6 +14,7 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
 from sololab import values
+from sololab.stix_read import stix_attenuator_periods
 
 # ---------------------------------------------------------------------------
 # shared helpers
@@ -108,6 +109,19 @@ _HIGHLIGHT_COLORS = ["orange", "cyan", "magenta", "yellow", "lime"]
 _ENERGY_BAND_COLORS = ["red", "blue", "green", "orange", "cyan", "magenta"]
 
 
+def _add_attenuator_marks(fig, counts, style, **where):
+    """Marks STIX attenuator-in periods: style="curve" shades them light
+    transparent yellow (lightcurves), style="spec" draws thin black dashed
+    lines at each start and end (spectrograms). `where` is passed on to
+    add_vrect/add_vline (row/col for subplot figures)."""
+    for t0, t1 in stix_attenuator_periods(counts):
+        if style == "curve":
+            fig.add_vrect(x0=t0, x1=t1, fillcolor="yellow", opacity=0.25, line_width=0, layer="below", **where)
+        else:
+            for t in (t0, t1):
+                fig.add_vline(x=t, line=dict(color="black", width=1, dash="dash"), **where)
+
+
 def _add_interval_highlights(fig, highlight_intervals, data_time=None):
     """Draws a fig.add_vrect per (start, end) interval, color-cycled and
     labeled #0/#1/... so multiple intervals (e.g. Sequence mode's tiles)
@@ -186,6 +200,7 @@ def stix_spectrogram_figure(
     if date_range:
         fig.update_xaxes(range=list(date_range))
     fig.update_layout(height=height, margin=dict(l=60, r=20, t=30, b=40))
+    _add_attenuator_marks(fig, counts, "spec")
     _add_interval_highlights(fig, highlight_intervals, data_time=None if date_range else time)
     return fig
 
@@ -231,7 +246,9 @@ def stix_counts_traces(
 
     plot_groups = []
     if integrate_bins:
-        for e_low, e_high in integrate_bins:
+        # Lowest energy first, so colours follow _ENERGY_BAND_COLORS by energy
+        # (lowest red, then blue, ...) whatever order the user typed them in.
+        for e_low, e_high in sorted(integrate_bins):
             e_idx = np.logical_and(mean_e >= e_low, mean_e <= e_high)
             if not np.any(e_idx):
                 continue
@@ -297,6 +314,7 @@ def stix_counts_figure(
         rangemode="tozero" if not ylogscale else None,
     )
     fig.update_layout(height=height, margin=dict(l=60, r=20, t=30, b=40))
+    _add_attenuator_marks(fig, counts, "curve")
     return fig
 
 
@@ -350,6 +368,7 @@ def stix_overlay_figure(
     if date_range:
         fig.update_xaxes(range=list(date_range))
     fig.update_layout(height=height, margin=dict(l=60, r=60, t=30, b=40))
+    _add_attenuator_marks(fig, counts, "spec")
     _add_interval_highlights(fig, highlight_intervals, data_time=None if date_range else counts["time"])
     return fig
 
@@ -420,7 +439,9 @@ def _stix_image_traces(results, mode="heatmap", legend=True, levels=_DEFAULT_CON
         ]
     levels = levels or _DEFAULT_CONTOUR_LEVELS
     traces = []
-    for i, result in enumerate(results):
+    # Lowest energy first: lowest range is always red, next blue, ... (same
+    # colour per band as the lightcurve, see stix_counts_traces).
+    for i, result in enumerate(sorted(results, key=lambda r: tuple(r["energy_range"]))):
         x, y, z = result["x_arcsec"], result["y_arcsec"], result["image"]
         peak = np.nanmax(z)
         e_lo, e_hi = result["energy_range"]
@@ -492,11 +513,43 @@ def stix_imaging_figure(results, mode="heatmap", height=500, levels=_DEFAULT_CON
     return fig
 
 
-def stix_imaging_mosaic_figure(results_per_tile, mode="contour", cols=3, height_per_row=300, levels=_DEFAULT_CONTOUR_LEVELS):
+def _eui_background_trace(overlay):
+    z = overlay["eui_log"]
+    zmin, zmax = np.nanpercentile(z, [2, 99.5])
+    return go.Heatmap(
+        x=overlay["x_arcsec"], y=overlay["y_arcsec"], z=z,
+        colorscale="gray", zmin=zmin, zmax=zmax, showscale=False, name=overlay["eui_label"],
+    )
+
+
+def stix_eui_overlay_figure(overlay, height=500, levels=_DEFAULT_CONTOUR_LEVELS):
+    """overlay: stix_imaging.eui_overlay's return dict for one interval
+    (overlay["stix"] = one list of results). EUI as a grey log background,
+    STIX as contours (always contours: a heatmap would hide EUI), both in
+    Helioprojective arcsec as seen from Solar Orbiter."""
+    fig = go.Figure([_eui_background_trace(overlay), *_stix_image_traces(overlay["stix"], "contour", levels=levels)])
+    fig.update_xaxes(title="Helioprojective Tx [arcsec]", scaleanchor="y", scaleratio=1, constrain="domain")
+    fig.update_yaxes(title="Helioprojective Ty [arcsec]", constrain="domain")
+    first = overlay["stix"][0]
+    t0, t1 = first["time_range"]
+    ranges = ", ".join(f"{lo:.0f}-{hi:.0f}" for lo, hi in (r["energy_range"] for r in overlay["stix"]))
+    fig.update_layout(
+        title=f"STIX {first['algorithm']} {ranges} keV ({t0.iso[11:19]}-{t1.iso[11:19]}) on {overlay['eui_label']}",
+        height=height, margin=dict(l=60, r=20, t=40, b=40),
+    )
+    return fig
+
+
+def stix_imaging_mosaic_figure(
+    results_per_tile, mode="contour", cols=3, height_per_row=300, levels=_DEFAULT_CONTOUR_LEVELS, eui_overlay=None,
+):
     """results_per_tile: list[list[dict]], one inner list per Sequence-mode
     tile (same shape each result dict as stix_imaging_figure's). Lays every
     tile out as a `cols`-wide grid of subplots; only the first tile's traces
-    keep their legend entries so the legend doesn't repeat per cell."""
+    keep their legend entries so the legend doesn't repeat per cell.
+    eui_overlay: stix_imaging.eui_overlay's Sequence return dict - then
+    results_per_tile should be its "stix" and every cell gets the same EUI
+    background (contours forced)."""
     import math
 
     n = len(results_per_tile)
@@ -508,8 +561,13 @@ def stix_imaging_mosaic_figure(results_per_tile, mode="contour", cols=3, height_
     fig = make_subplots(rows=rows, cols=cols, subplot_titles=titles)
     for i, tile_results in enumerate(results_per_tile):
         row, col = i // cols + 1, i % cols + 1
-        for trace in _stix_image_traces(tile_results, mode, legend=(i == 0), levels=levels):
+        if eui_overlay is not None:
+            fig.add_trace(_eui_background_trace(eui_overlay), row=row, col=col)
+        cell_mode = "contour" if eui_overlay is not None else mode
+        for trace in _stix_image_traces(tile_results, cell_mode, legend=(i == 0), levels=levels):
             fig.add_trace(trace, row=row, col=col)
+    if eui_overlay is not None:
+        fig.update_layout(title=f"STIX on {eui_overlay['eui_label']}")
     fig.update_layout(height=height_per_row * rows, margin=dict(l=40, r=20, t=40, b=40))
     return fig
 
@@ -741,7 +799,7 @@ def rpw_bkg_combined_figure(hfr_psd, tnr_psd, height=380):
                 x=frequency,
                 y=bkg,
                 mode="markers+lines",
-                name=f"{psd['type'].upper()} Background ({psd.get('polling_function')})",
+                name=f"{psd['type'].upper()} Background<br>({psd.get('polling_function')})",
                 line=dict(color=color),
                 error_y=error_y,
             )
@@ -790,6 +848,8 @@ def epd_flux_figure(
     round_epd_label=True,
     resample=None,
     height=420,
+    zero_as_gap=False,
+    sensor="ept",
 ):
     """Port of plot_ept_data, now with real resampling: `resample` (e.g.
     "1min", "30sec") bins the flux series via pandas `.resample(freq).mean()`
@@ -797,7 +857,10 @@ def epd_flux_figure(
     average (which ignored the "Resample" UI control entirely - see
     Backend Fixes item 14). The jet_r 7-color cycle used by matplotlib's
     set_prop_cycle isn't replicated; Plotly's default qualitative palette is
-    used instead (a deliberate visual simplification)."""
+    used instead (a deliberate visual simplification).
+
+    zero_as_gap: leave values <= 0 out (gaps) instead of flooring them at
+    0.1, drawing small markers so isolated non-zero samples stay visible."""
     df = epd_df
     if date_range is not None:
         start, end = date_range
@@ -805,6 +868,10 @@ def epd_flux_figure(
         df = df.loc[mask]
 
     freq = _epd_resample_freq(resample)
+    # channel picks made for another sensor (e.g. EPT's [2, 6, 14, 18, 26] on
+    # HET's 4 electron bins) may not exist - drop them, or plot all if none do
+    n_channels = len(energies_ept[f"{particle}_Bins_Low_Energy"])
+    channels = [c for c in channels if c < n_channels] or list(range(n_channels))
 
     traces = []
     for channel in channels:
@@ -821,12 +888,18 @@ def epd_flux_figure(
         # EPD's Y-axis is always log (see update_yaxes below) - floor at 0.1
         # so a true zero/negative value (routine after background
         # subtraction) doesn't silently drop the point instead of plotting it.
+        if zero_as_gap:
+            # "> 0" alone keeps float32 leftovers of a bkg subtraction (~1e-6),
+            # which stretch the log axis down to 1u; treat < 1e-6 x channel max as 0
+            y = y.where(y > 1e-6 * y.abs().max())
+            traces.append(go.Scatter(x=y.index, y=y, mode="lines+markers", marker=dict(size=3), name=label))
+            continue
         y = y.clip(lower=0.1)
         traces.append(go.Scatter(x=y.index, y=y, mode="lines", name=label))
 
     fig = go.Figure(traces)
     fig.update_yaxes(
-        title=f"EPD - EPT {particle} flux<br>[(cm^2 sr s MeV)^-1]",
+        title=f"EPD - {sensor.upper()} {particle} flux<br>[(cm^2 sr s MeV)^-1]",
         type="log",
     )
     fig.update_layout(
@@ -837,42 +910,81 @@ def epd_flux_figure(
     return fig
 
 
-def epd_spectrogram_figure(epd_df, energies_ept, particle="Electron", channels=None, date_range=None, resample=None, logscale=True, height=420):
+# Rest energies m c^2 [MeV] for the inverse-speed axis. "Ion" channels of
+# EPT/HET/STEP are proton-calibrated, so they are converted as protons.
+EPD_REST_ENERGY_MEV = {"Electron": 0.51099895, "Ion": 938.27208816}
+
+
+def epd_inverse_speed(kinetic_mev, particle):
+    """c/v = 1/beta from kinetic energy, relativistically: gamma = 1 + E_k/(m c^2),
+    beta = sqrt(1 - 1/gamma^2). The classical v = sqrt(2E/m) is badly off for
+    EPD electrons (beta ~0.3-1)."""
+    gamma = 1 + np.asarray(kinetic_mev, dtype=float) / EPD_REST_ENERGY_MEV[particle]
+    return 1 / np.sqrt(1 - 1 / gamma**2)
+
+
+def _epd_channel_edges(low, width):
+    """n+1 heatmap cell bounds: the outer edges of the first/last channel and,
+    between neighbours, the midpoint of one channel's top and the next one's
+    bottom - the shared edge for contiguous bins (HET), the overlap centre for
+    EPT's overlapping ones."""
+    high = low + width
+    return np.concatenate([[low[0]], (high[:-1] + low[1:]) / 2, [high[-1]]])
+
+
+def epd_spectrogram_figure(
+    epd_df, energies_ept, particle="Electron", channels=None, date_range=None, resample=None, logscale=True, height=420,
+    inverse_speed=False, sensor="ept",
+):
     """EPD flux spectrogram - same idea as rpw_psd_figure/stix_spectrogram_figure:
     a time x energy-channel heatmap colored by flux, instead of one line per
-    channel. Y-axis uses each channel's bin-center energy (low + width/2)."""
+    channel. Cells span each channel's energy bin (see _epd_channel_edges).
+
+    inverse_speed: y = c/v (1/beta) of the bin edges instead of energy,
+    following the velocity-dispersion-analysis convention used for EPD
+    electrons and ions (e.g. the CoSEE-Cat electron catalogue, arXiv:2509.03250,
+    and EPD VDA figures in A&A 2025, aa52511-24 Fig. 10): time on x, linear c/v
+    on y - first arrivals then lie on the straight line t = t0 + (L/c)(c/v) -
+    and each channel normalised to its own maximum so the dispersion ridge is
+    visible across channels whose fluxes differ by decades."""
     df = epd_df
     if date_range is not None:
         start, end = date_range
         df = df.loc[(df.index > start) & (df.index <= end)]
 
-    if channels is None:
-        channels = list(range(len(energies_ept[f"{particle}_Bins_Low_Energy"])))
+    n_channels = len(energies_ept[f"{particle}_Bins_Low_Energy"])
+    channels = [c for c in (channels if channels is not None else range(n_channels)) if c < n_channels] or list(range(n_channels))
     flux = df[f"{particle}_Flux"][[f"{particle}_Flux_{c}" for c in channels]]
 
     freq = _epd_resample_freq(resample)
     if freq:
         flux = flux.resample(freq).mean()
 
-    low = np.asarray(energies_ept[f"{particle}_Bins_Low_Energy"])[channels]
-    width = np.asarray(energies_ept[f"{particle}_Bins_Width"])[channels]
-    energy = low + width / 2
+    low = np.asarray(energies_ept[f"{particle}_Bins_Low_Energy"], dtype=float)[channels]
+    width = np.asarray(energies_ept[f"{particle}_Bins_Width"], dtype=float)[channels]
+    edges = _epd_channel_edges(low, width)
 
-    z = flux.values.T  # (n_channels, n_time)
+    z = flux.values.T.astype(float)  # (n_channels, n_time)
+    cbar = "Flux [(cm^2 sr s MeV)^-1]"
+    if inverse_speed:
+        with np.errstate(divide="ignore", invalid="ignore"):
+            peak = np.nanmax(np.where(np.isfinite(z), z, -np.inf), axis=1, keepdims=True)
+            z = np.where(peak > 0, z / peak, np.nan)
+        cbar = "Flux /<br>channel max"
+        # c/v falls with energy: flip so y (and the rows) increase upward
+        y, z = epd_inverse_speed(edges, particle)[::-1], z[::-1]
+    else:
+        y = edges
     if logscale:
         with np.errstate(divide="ignore", invalid="ignore"):
             z = np.where(z > 0, np.log10(z), np.nan)
+        cbar = f"Log10 {cbar.split(' [')[0]}"
 
-    fig = go.Figure(
-        go.Heatmap(
-            x=flux.index,
-            y=energy,
-            z=z,
-            colorscale="Jet",
-            colorbar=dict(title="Log10 Flux" if logscale else "Flux [(cm^2 sr s MeV)^-1]"),
-        )
-    )
-    fig.update_yaxes(title=f"{particle} Energy<br>[MeV]", type="log")
+    fig = go.Figure(go.Heatmap(x=flux.index, y=y, z=z, colorscale="Jet", colorbar=dict(title=cbar)))
+    if inverse_speed:
+        fig.update_yaxes(title=f"EPD - {sensor.upper()} {particle}<br>c/v", type="linear")
+    else:
+        fig.update_yaxes(title=f"EPD - {sensor.upper()} {particle}<br>Energy [MeV]", type="log")
     fig.update_layout(height=height, margin=dict(l=70, r=20, t=30, b=40))
     return fig
 
@@ -980,7 +1092,7 @@ def resolve_common_time_range(time_arrays, date_range=None, exact=False):
     return start, end, label
 
 
-def resolve_combined_panels(display, rpw_mode, stix_mode, hfr_frequencies, tnr_frequencies):
+def resolve_combined_panels(display, rpw_mode, stix_mode, hfr_frequencies, tnr_frequencies, epd_mode="curve"):
     """Port of the plots_todo loop in quicklook_plot (quicklooks.py
     ~889-906) - one panel id per row of the combined figure, in the order
     instruments were selected.
@@ -1006,7 +1118,7 @@ def resolve_combined_panels(display, rpw_mode, stix_mode, hfr_frequencies, tnr_f
             elif stix_mode == "curve":
                 plots_todo.append("stix_curve_0")
         if disp == "epd":
-            plots_todo.append("epd_curve_0")
+            plots_todo.append("epd_spec_0" if epd_mode == "spec" else "epd_curve_0")
     return plots_todo
 
 
@@ -1089,6 +1201,10 @@ def quicklook_plot_plotly(
     epd_particle="Electron",
     epd_round_label=True,
     epd_resample=None,
+    epd_zero_as_gap=False,
+    epd_mode="curve",
+    epd_inverse_speed=False,
+    epd_sensor="ept",
     fontsize=13,
     linewidth=2,
     height_per_panel=140,
@@ -1134,7 +1250,7 @@ def quicklook_plot_plotly(
         )
     d_range = (start, end)
 
-    plots_todo = resolve_combined_panels(display, rpw_mode, stix_mode, hfr_frequencies, tnr_frequencies)
+    plots_todo = resolve_combined_panels(display, rpw_mode, stix_mode, hfr_frequencies, tnr_frequencies, epd_mode)
     if not plots_todo:
         raise ValueError("Nothing to plot for the current display/mode selection.")
     n_plots = len(plots_todo)
@@ -1215,6 +1331,7 @@ def quicklook_plot_plotly(
                 fig.add_trace(spec_fig.data[0], row=row, col=1, secondary_y=False)
                 _copy_yaxis(fig, spec_fig.layout.yaxis, row)
                 fig.data[-1].colorbar.update(**_colorbar_domain(fig, fig.data[-1]))
+                _add_attenuator_marks(fig, stix_counts, "spec", row=row, col=1)
                 if ptype == "overlay":
                     start_idx = len(fig.data)
                     for tr in stix_counts_traces(
@@ -1242,9 +1359,19 @@ def quicklook_plot_plotly(
                 ):
                     fig.add_trace(tr, row=row, col=1, secondary_y=False)
                 fig.update_yaxes(type="log" if stix_curves_ylogscale else "linear", row=row, col=1, secondary_y=False)
+                _add_attenuator_marks(fig, stix_counts, "curve", row=row, col=1)
                 legend_count += 1
                 _assign_row_legend(fig, fig.data[start_idx:], legend_count)
 
+        elif origin == "epd" and ptype == "spec":
+            # all channels: a spectrogram of the 5 line-plot picks is mostly gaps
+            spec_fig = epd_spectrogram_figure(
+                epd_data, epd_energies, particle=epd_particle, date_range=d_range, resample=epd_resample,
+                inverse_speed=epd_inverse_speed, sensor=epd_sensor,
+            )
+            fig.add_trace(spec_fig.data[0], row=row, col=1, secondary_y=False)
+            _copy_yaxis(fig, spec_fig.layout.yaxis, row)
+            fig.data[-1].colorbar.update(**_colorbar_domain(fig, fig.data[-1]))
         elif origin == "epd":
             epd_fig = epd_flux_figure(
                 epd_data,
@@ -1254,6 +1381,8 @@ def quicklook_plot_plotly(
                 date_range=d_range,
                 round_epd_label=epd_round_label,
                 resample=epd_resample,
+                zero_as_gap=epd_zero_as_gap,
+                sensor=epd_sensor,
             )
             start_idx = len(fig.data)
             for tr in epd_fig.data:

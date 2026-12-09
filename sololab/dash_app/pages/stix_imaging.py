@@ -25,10 +25,12 @@ Two-stage flow (see sololab.stix_imaging's module docstring for the "why"):
    every image (single interval or each Sequence tile), only requires the
    estimate to exist, not to be re-run.
 
-EUI background overlay is a stated placeholder only (disabled checkbox) -
-not implemented in this pass. See sololab.stix_imaging's module docstring
-for the reconstruction pipeline itself, including confirmed upstream
-stixpy 0.3.0 bugs that currently block reconstruction from completing.
+"Find EUI images" (collapsible) lists the 5 EUI L2 images closest to the
+chosen time range (stix_imaging.find_closest_eui_images); "Overlay STIX on
+selected EUI image" redraws the current STIX result as contours on it
+(stix_imaging.eui_overlay). See sololab.stix_imaging's module docstring
+for the reconstruction pipeline itself (works on real archive CPD files
+with stixpy 0.3.0; stixpy's old bundled test file does not).
 """
 import contextlib
 import logging
@@ -54,7 +56,7 @@ from sololab.dash_app.utils import (
 
 logger = logging.getLogger(__name__)
 
-dash.register_page(__name__, path="/imaging/stix", name="STIX Imaging")
+dash.register_page(__name__, path="/imaging/stix", name="STIX+EUI Imaging")
 
 
 def _energy_ranges_modal():
@@ -93,7 +95,7 @@ DEFAULT_CONTOUR_LEVELS_PCT = [50, 75, 90]
 def layout(**kwargs):
     return dbc.Container(
         [
-            html.H3("STIX Imaging", className="mt-3"),
+            html.H3("STIX+EUI Imaging", className="mt-3"),
             _energy_ranges_modal(),
             _contour_levels_modal(),
             dbc.Modal(
@@ -342,11 +344,37 @@ def _controls_card():
                 ),
                 dbc.Button("Run STIX Imaging", id="stix-run-imaging-btn", color="success", disabled=True, className="w-100 mb-3"),
                 html.Hr(),
-                dbc.Checkbox(
-                    id="stix-imaging-eui-overlay-enabled",
-                    label="Enable EUI overlay (coming soon)",
-                    value=False,
-                    disabled=True,
+                dbc.Button(
+                    "Find EUI images ▾", id="stix-imaging-eui-toggle-btn",
+                    color="secondary", outline=True, size="sm", className="w-100 mb-2",
+                ),
+                dbc.Collapse(
+                    [
+                        dbc.Button(
+                            f"Search 5 closest EUI images (±{stix_imaging_core.EUI_SEARCH_MARGIN.to_value(u.hour):g} h)",
+                            id="stix-imaging-eui-search-btn", color="primary", size="sm", className="w-100 mb-2",
+                        ),
+                        dbc.Spinner(
+                            [
+                                html.Div(id="stix-imaging-eui-list-msg", className="small"),
+                                dbc.RadioItems(id="stix-imaging-eui-choice", options=[], className="small mb-2"),
+                            ],
+                            color="primary", size="sm",
+                        ),
+                        dbc.Spinner(
+                            dbc.Button(
+                                "Overlay STIX on selected EUI image", id="stix-imaging-eui-overlay-btn",
+                                color="success", size="sm", disabled=True, className="w-100 mb-1",
+                            ),
+                            color="success", size="sm",
+                        ),
+                        dbc.Button(
+                            "Show STIX only", id="stix-imaging-eui-clear-btn",
+                            color="secondary", outline=True, size="sm", className="w-100",
+                        ),
+                    ],
+                    id="stix-imaging-eui-collapse",
+                    is_open=False,
                 ),
             ]
         ),
@@ -461,6 +489,12 @@ def estimate_stix_imaging_flare_location(n_clicks, sid):
                 html.Li(f"SolO-Sun distance: {estimate['sun_distance_au']:.3f} AU"),
                 html.Li(f"SolO-Earth distance: {estimate['earth_distance_au']:.3f} AU"),
                 html.Li(f"Flare location: Tx={estimate['flare_tx_arcsec']:.1f}\", Ty={estimate['flare_ty_arcsec']:.1f}\""),
+                html.Li(
+                    f"Located from {format_dt_input(estimate['location_time_range'][0].datetime)} to "
+                    f"{format_dt_input(estimate['location_time_range'][1].datetime)}, "
+                    f"{estimate['location_energy_range'][0]:g}-{estimate['location_energy_range'][1]:g} keV"
+                    + (" (attenuator in: images below 20 keV not recommended)" if estimate["attenuator_in"] else "")
+                ),
                 html.Li(f"Observation: {format_dt_input(obs_start.datetime)} to {format_dt_input(obs_end.datetime)}"),
             ],
             className="mb-0",
@@ -913,6 +947,7 @@ def run_stix_imaging(
                         set_progress((count, total, f"{count}/{total}"))
                     results_per_tile.append(tile_results)
                 session_store.set(sid, "stix_imaging_result", results_per_tile)
+                session_store.delete(sid, "stix_imaging_eui_overlay")  # drawn from the previous result
                 marks = {
                     i: format_dt_input(tile_results[0]["time_range"][0].datetime)[-8:]
                     for i, tile_results in enumerate(results_per_tile)
@@ -936,6 +971,7 @@ def run_stix_imaging(
                 )
                 set_progress((i + 1, n_ranges, f"{i + 1}/{n_ranges}"))
             session_store.set(sid, "stix_imaging_result", results)
+            session_store.delete(sid, "stix_imaging_eui_overlay")  # drawn from the previous result
             fig = plotting.stix_imaging_figure(results, mode=display_mode or "heatmap", levels=levels)
             return fig, "", "success", False, 0, {}, 0, hide, hide, hide, "single", {}, hide
     except Exception as exc:  # noqa: BLE001
@@ -965,22 +1001,35 @@ def toggle_stix_imaging_display(view, display_mode, tile_index, contour_levels_p
     slider/play controls in that view; stix-imaging-download-all-btn is
     untouched here (its visibility only depends on sequence vs single, set
     once by run_stix_imaging)."""
+    return _current_figure(sid, view, display_mode, tile_index, contour_levels_pct)
+
+
+def _current_figure(sid, view, display_mode, tile_index, contour_levels_pct):
+    """Figure + slider/play/download visibility for the cached result, on
+    the cached EUI overlay when there is one (overlay_stix_imaging_on_eui)."""
     result = session_store.get(sid, "stix_imaging_result")
     if not result:
         raise PreventUpdate
+    overlay = session_store.get(sid, "stix_imaging_eui_overlay")
     show, hide = {}, {"display": "none"}
     levels = _contour_level_fractions(contour_levels_pct)
     is_sequence = isinstance(result[0], list)
+
+    def single(results, tile_overlay_stix):
+        if overlay is None:
+            return plotting.stix_imaging_figure(results, mode=display_mode or "heatmap", levels=levels)
+        return plotting.stix_eui_overlay_figure({**overlay, "stix": tile_overlay_stix}, levels=levels)
+
     if is_sequence and view == "mosaic":
-        fig = plotting.stix_imaging_mosaic_figure(result, mode=display_mode or "contour", levels=levels)
+        fig = plotting.stix_imaging_mosaic_figure(
+            overlay["stix"] if overlay else result, mode=display_mode or "contour", levels=levels, eui_overlay=overlay,
+        )
         return fig, hide, hide, hide
     if is_sequence:
         if tile_index is None or tile_index >= len(result):
             raise PreventUpdate
-        fig = plotting.stix_imaging_figure(result[tile_index], mode=display_mode or "heatmap", levels=levels)
-        return fig, show, show, show
-    fig = plotting.stix_imaging_figure(result, mode=display_mode or "heatmap", levels=levels)
-    return fig, hide, hide, show
+        return single(result[tile_index], overlay and overlay["stix"][tile_index]), show, show, show
+    return single(result, overlay and overlay["stix"]), hide, hide, show
 
 
 @callback(
@@ -1056,3 +1105,111 @@ dash.clientside_callback(
     State("stix-imaging-mosaic-figure-store", "data"),
     prevent_initial_call=True,
 )
+
+
+@callback(
+    Output("stix-imaging-eui-collapse", "is_open"),
+    Input("stix-imaging-eui-toggle-btn", "n_clicks"),
+    State("stix-imaging-eui-collapse", "is_open"),
+    prevent_initial_call=True,
+)
+def toggle_stix_imaging_eui_section(n_clicks, is_open):
+    return not is_open
+
+
+def _eui_offset_label(minutes):
+    if minutes == 0:
+        return "during STIX interval"
+    return f"{abs(minutes):.1f} min {'before' if minutes < 0 else 'after'} STIX"
+
+
+@callback(
+    Output("stix-imaging-eui-list-msg", "children"),
+    Output("stix-imaging-eui-choice", "options"),
+    Output("stix-imaging-eui-choice", "value"),
+    Output("stix-imaging-eui-overlay-btn", "disabled"),
+    Input("stix-imaging-eui-search-btn", "n_clicks"),
+    State("stix-imaging-time-start", "value"),
+    State("stix-imaging-time-end", "value"),
+    State("session-id", "data"),
+    prevent_initial_call=True,
+)
+def search_stix_imaging_eui_images(n_clicks, start, end, sid):
+    """Lists the 5 closest EUI images as radio options, closest first and
+    pre-selected; the full entries are cached for the overlay callback."""
+    def warn(text, color="warning"):
+        return dbc.Alert(text, color=color, className="py-1 mb-0"), [], None, True
+
+    if not (start and end):
+        return warn("Set the STIX imaging start/end time first.")
+    try:
+        images = stix_imaging_core.find_closest_eui_images(start, end)
+    except Exception as exc:  # noqa: BLE001 - SOAR/network errors go to the user
+        logger.exception("EUI search failed")
+        return warn(f"EUI search failed: {exc}", "danger")
+    if not images:
+        margin = stix_imaging_core.EUI_SEARCH_MARGIN.to_value(u.hour)
+        return warn(f"No EUI L2 images within ±{margin:g} h of the STIX interval.")
+    session_store.set(sid, "stix_imaging_eui_candidates", images)
+    options = [
+        {
+            "label": f"{img['product'].removeprefix('eui-').removesuffix('-image').upper()} {img['wavelength']:g} Å"
+                     f" · {img['time'].iso[:19]} · {_eui_offset_label(img['minutes'])}",
+            "value": i,
+        }
+        for i, img in enumerate(images)
+    ]
+    return "", options, 0, False
+
+
+@callback(
+    Output("stix-imaging-graph", "figure", allow_duplicate=True),
+    Output("stix-imaging-alert", "children", allow_duplicate=True),
+    Output("stix-imaging-alert", "color", allow_duplicate=True),
+    Output("stix-imaging-alert", "is_open", allow_duplicate=True),
+    Input("stix-imaging-eui-overlay-btn", "n_clicks"),
+    State("stix-imaging-eui-choice", "value"),
+    State("stix-imaging-sequence-view", "value"),
+    State("stix-imaging-display-mode", "value"),
+    State("stix-imaging-tile-slider", "value"),
+    State("stix-imaging-contour-levels-store", "data"),
+    State("session-id", "data"),
+    prevent_initial_call=True,
+)
+def overlay_stix_imaging_on_eui(n_clicks, choice, view, display_mode, tile_index, contour_levels_pct, sid):
+    """Downloads the chosen EUI image (cached on disk), reprojects the whole
+    cached STIX result onto it - every tile of a Sequence, all on this same
+    EUI image - and caches that, so slider/play/mosaic redraws stay on EUI
+    until "Show STIX only" or a new Run."""
+    images = session_store.get(sid, "stix_imaging_eui_candidates")
+    result = session_store.get(sid, "stix_imaging_result")
+    try:
+        if not images or choice is None:
+            raise ValueError("Search and select an EUI image first.")
+        if not result:
+            raise ValueError("Run STIX Imaging first.")
+        first = result[0][0] if isinstance(result[0], list) else result[0]
+        if "flare_location" not in first:
+            raise ValueError("Re-run STIX Imaging (this result predates the EUI overlay).")
+        path = stix_imaging_core.fetch_eui_image(images[choice])
+        session_store.set(sid, "stix_imaging_eui_overlay", stix_imaging_core.eui_overlay(path, result))
+        fig = _current_figure(sid, view, display_mode, tile_index, contour_levels_pct)[0]
+        return fig, "", "success", False
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("EUI overlay failed")
+        return dash.no_update, f"EUI overlay failed: {exc}", "danger", True
+
+
+@callback(
+    Output("stix-imaging-graph", "figure", allow_duplicate=True),
+    Input("stix-imaging-eui-clear-btn", "n_clicks"),
+    State("stix-imaging-sequence-view", "value"),
+    State("stix-imaging-display-mode", "value"),
+    State("stix-imaging-tile-slider", "value"),
+    State("stix-imaging-contour-levels-store", "data"),
+    State("session-id", "data"),
+    prevent_initial_call=True,
+)
+def clear_stix_imaging_eui_overlay(n_clicks, view, display_mode, tile_index, contour_levels_pct, sid):
+    session_store.delete(sid, "stix_imaging_eui_overlay")
+    return _current_figure(sid, view, display_mode, tile_index, contour_levels_pct)[0]

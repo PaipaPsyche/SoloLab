@@ -477,12 +477,35 @@ def stix_plot_spectrogram(counts_dict,savename=None,colorbar=True,
 
     if(ylogscale):
         ax.set_yscale('log')
+    _mark_attenuator(ax, counts_dict, "spec")
     #return fig, axes
     if(savename):
         plt.savefig(savename,bbox_inch="tight")
 
 
     return ax
+
+
+def _mark_attenuator(ax, counts_dict, style):
+    """STIX attenuator-in periods: style "curve" shades them light transparent
+    yellow (lightcurves), "spec" draws thin black dashed lines at each start
+    and end (spectrograms)."""
+    from .stix_read import stix_attenuator_periods
+    for t0, t1 in stix_attenuator_periods(counts_dict):
+        if style == "curve":
+            ax.axvspan(t0, t1, color="yellow", alpha=0.25, lw=0, zorder=0)
+        else:
+            for t in (t0, t1):
+                ax.axvline(t, color="black", lw=0.8, ls="--")
+
+
+def _over_spectrogram(ax):
+    """True when ax shares its x axis with one holding a spectrogram (the
+    twinx curves of an overlay plot) - those get the spectrogram's lines,
+    not yellow shading on top of the heatmap."""
+    from matplotlib.collections import QuadMesh
+    twins = [a for a in ax.get_shared_x_axes().get_siblings(ax) if a.get_position().bounds == ax.get_position().bounds]
+    return any(isinstance(c, QuadMesh) for a in twins for c in a.collections)
 
 
 def stix_plot_bkg(l1_counts,ax=None):
@@ -629,6 +652,8 @@ def stix_plot_counts(counts_dict,savename=None,
 
     ax.set_ylabel('STIX \n Count Rate [cts/sec]',fontsize=axis_fontsize)
     ax.grid(True)
+    if not _over_spectrogram(ax):
+        _mark_attenuator(ax, counts_dict, "curve")
 
 
     return ax

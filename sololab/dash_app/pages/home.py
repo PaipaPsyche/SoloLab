@@ -54,7 +54,7 @@ layout = dbc.Container(
                     _instrument_card(
                         "EPD",
                         "Energetic Particles Detector - measures in-situ fluxes of energetic "
-                        "electrons, protons and ions (via its EPT sensor) across a range of "
+                        "electrons, protons and ions (via its EPT, HET and STEP sensors) across a range of "
                         "energies, tracing particle acceleration and transport from the Sun.",
                     ),
                     md=4,
@@ -96,6 +96,15 @@ layout = dbc.Container(
                         " - stack any combination of loaded instruments into one multi-panel figure "
                         "sharing a single time axis, with a user-controlled panel order - the main "
                         "tool for correlating an event across X-ray, radio, and particle signatures.",
+                    ]
+                ),
+                html.Li(
+                    [
+                        html.B("Auto Plot"),
+                        " - the one-click shortcut: choose a start time, a window length and the "
+                        "instruments, and the app downloads everything covering that window (joining "
+                        "files/days as needed) and draws the stacked plot. Optional automatic background "
+                        "subtraction, with plots of the background it used.",
                     ]
                 ),
                 html.Li(

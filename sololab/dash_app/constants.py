@@ -26,6 +26,12 @@ EPD_RESAMPLE_DEFAULT = "1min"
 # Values are solo_epd_loader's key prefixes ("Ion_Flux", "Ion_Bins_Text"...) -
 # EPT has no "Proton_*" keys, so "Proton" as a value broke every EPD proton plot.
 EPD_PARTICLE_OPTIONS = [{"label": "Electron", "value": "Electron"}, {"label": "Proton", "value": "Ion"}]
+# Sensors solo_epd_loader (0.4.x) can read; SIS isn't supported by it, so it isn't offered.
+# utils.load_epd maps HET's "H_*" and STEP's Magnet/Electron_Avg keys onto the EPT names above.
+EPD_SENSOR_OPTIONS = [{"label": "EPT", "value": "ept"}, {"label": "HET", "value": "het"}, {"label": "STEP", "value": "step"}]
+EPD_SENSOR_HELP = "EPT: e 0.03-0.5 MeV, p 0.05-6 MeV. HET: e 0.45-19 MeV, p 7-105 MeV. STEP: e 4-63 keV, ions 6-68 keV (one telescope)."
+EPD_VIEWING_OPTIONS = ["sun", "asun", "north", "south"]  # EPT/HET telescopes; STEP has a single one
+EPD_PLOT_TYPE_OPTIONS = ["time profiles", "spectrogram"]
 
 PLOT_TYPE_OPTIONS = ["spectrogram", "time profiles", "overlay"]
 RPW_OVERLAP_OPTIONS = ["Only TNR", "Only HFR", "Both"]
@@ -76,6 +82,7 @@ DEFAULT_PLOT_PREFS = {
     "epd": {
         "type": "time profiles",
         "logy": False,
+        "inverse_speed": False,
         "selected_channels": [2, 6, 14, 18, 26],
     },
     "combined": {

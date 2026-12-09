@@ -1,6 +1,7 @@
-"""Import EPD (EPT) data - port of ImportEpdDialog in sololab_app.py.
+"""Import EPD (EPT / HET / STEP) data - port of ImportEpdDialog in sololab_app.py.
 
 Unlike STIX/RPW, this isn't a local-file upload: solo_epd_loader.epd_load
+(via utils.load_epd, which normalises every sensor to EPT's column names)
 downloads (and caches) the requested day's CDF from the SOAR archive itself
 when autodownload=True. The desktop dialog let the user pick a local
 download folder; that has no web equivalent (the server, not the user's
@@ -17,7 +18,6 @@ import dash_bootstrap_components as dbc
 import numpy as np
 from dash import Input, Output, State, callback, dcc, html
 from dash.exceptions import PreventUpdate
-from solo_epd_loader import epd_load
 
 from sololab.dash_app import plotting
 from sololab.dash_app.constants import (
@@ -28,9 +28,12 @@ from sololab.dash_app.constants import (
     EPD_PREVIEW_CHANNELS,
     EPD_RESAMPLE_DEFAULT,
     EPD_RESAMPLE_OPTIONS,
+    EPD_SENSOR_HELP,
+    EPD_SENSOR_OPTIONS,
+    EPD_VIEWING_OPTIONS,
 )
 from sololab.dash_app.session_store import session_store
-from sololab.dash_app.utils import format_dt_input, parse_dt_input
+from sololab.dash_app.utils import epd_sources, format_dt_input, load_epd, parse_dt_input
 from sololab.values import get_poll_func
 
 logger = logging.getLogger(__name__)
@@ -85,6 +88,27 @@ def _layout():
                                     date=date.today().isoformat(),
                                     display_format="YYYY-MM-DD",
                                     className="d-block mb-2",
+                                ),
+                                html.Label("Sensor"),
+                                dcc.Dropdown(
+                                    id="epd-sensor",
+                                    options=EPD_SENSOR_OPTIONS,
+                                    value="ept",
+                                    clearable=False,
+                                ),
+                                html.Div(EPD_SENSOR_HELP, className="small text-muted mb-2"),
+                                html.Div(
+                                    [
+                                        html.Label("Viewing direction"),
+                                        dcc.Dropdown(
+                                            id="epd-viewing",
+                                            options=EPD_VIEWING_OPTIONS,
+                                            value="sun",
+                                            clearable=False,
+                                            className="mb-2",
+                                        ),
+                                    ],
+                                    id="epd-viewing-row",
                                 ),
                                 html.Label("Particle type"),
                                 dcc.Dropdown(
@@ -204,36 +228,34 @@ def _layout():
     Output("epd-alert", "is_open"),
     Input("epd-download-btn", "n_clicks"),
     State("epd-date", "date"),
+    State("epd-sensor", "value"),
+    State("epd-viewing", "value"),
     State("session-id", "data"),
     prevent_initial_call=True,
 )
-def epd_download(n_clicks, date_str, sid):
+def epd_download(n_clicks, date_str, sensor, viewing, sid):
     if not n_clicks:
         raise PreventUpdate
     try:
-        date_int = int(date_str.replace("-", ""))
-        df_protons, df_electrons, energies = epd_load(
-            sensor="ept",
-            level="l2",
-            startdate=date_int,
-            enddate=date_int,
-            viewing="sun",
-            path=EPD_CACHE_DIR,
-            autodownload=True,
-        )
-        # epd_load returns ([], [], []) - empty lists, not DataFrames -
-        # when no data file exists for the requested date/viewing, instead
-        # of raising. Treat that as a real error rather than a silent
-        # "success" that would crash later on df.index.
-        if isinstance(df_electrons, list) or isinstance(df_protons, list):
-            raise ValueError(f"No EPD data available for {date_str} (viewing='sun').")
+        df_protons, df_electrons, energies = load_epd(sensor, viewing, date_str, date_str, EPD_CACHE_DIR)
         session_store.set(sid, "epd_protons_df", df_protons)
         session_store.set(sid, "epd_electrons_df", df_electrons)
         session_store.set(sid, "epd_energies", energies)
-        return False, False, False, f"EPD data downloaded for {date_str}.", "success", True
+        # what was downloaded, so LOAD/preview label it right even if the dropdowns change afterwards
+        session_store.set(sid, "epd_download_info", {"sensor": sensor, "viewing": viewing})
+        return False, False, False, f"EPD-{sensor.upper()} data downloaded for {date_str}.", "success", True
     except Exception as exc:  # noqa: BLE001
         logger.exception("Unhandled error in callback")
         return True, True, True, str(exc), "danger", True
+
+
+@callback(Output("epd-viewing-row", "style"), Input("epd-sensor", "value"))
+def toggle_epd_viewing(sensor):
+    return {"display": "none"} if sensor == "step" else {"display": "block"}
+
+
+def _epd_sensor(sid):
+    return (session_store.get(sid, "epd_download_info") or {}).get("sensor", "ept")
 
 
 @callback(
@@ -278,6 +300,7 @@ def epd_preview(n_clicks, particle, resample, date_str, sid):
             channels=EPD_PREVIEW_CHANNELS,
             date_range=date_range,
             resample=resample,
+            sensor=_epd_sensor(sid),
         )
         return fig, format_dt_input(date_range[0]), format_dt_input(date_range[1]), {"display": "block"}, "", "success", False
     except Exception as exc:  # noqa: BLE001
@@ -319,7 +342,7 @@ def epd_preview_with_bkg(n_clicks, particle, resample, bkg_start, bkg_end, poll,
 
         fig = plotting.epd_flux_figure(
             df_sub, energies, particle=particle, channels=EPD_PREVIEW_CHANNELS,
-            date_range=(df.index.min(), df.index.max()), resample=resample,
+            date_range=(df.index.min(), df.index.max()), resample=resample, sensor=_epd_sensor(sid),
         )
         fig.add_vline(x=start, line_color="red")
         fig.add_vline(x=end, line_color="red")
@@ -378,12 +401,14 @@ def epd_load_click(n_clicks, date_str, particle, resample, bkg_enabled, bkg_star
 
     final_key = "epd_electrons_final" if particle == "Electron" else "epd_protons_final"
     session_store.set(sid, final_key, df)
+    info = session_store.get(sid, "epd_download_info") or {"sensor": "ept", "viewing": "sun"}
+    session_store.set(sid, "sources_epd", epd_sources(date_str, date_str, info["viewing"], info["sensor"]))
     session_store.set(
         sid, "epd_meta",
-        {"date": date_str, "particle": particle, "resample": resample, "bkg_enabled": bool(bkg_enabled), "bkg_poll_function": poll},
+        {"date": date_str, "particle": particle, "resample": resample, "bkg_enabled": bool(bkg_enabled), "bkg_poll_function": poll, **info},
     )
     status = dict(status or {})
     status["epd"] = {
-        "loaded": True, "date": date_str, "particle": particle, "resample": resample, "bkg_enabled": bool(bkg_enabled),
+        "loaded": True, "date": date_str, "particle": particle, "resample": resample, "bkg_enabled": bool(bkg_enabled), **info,
     }
     return status, "EPD data loaded.", "success", True

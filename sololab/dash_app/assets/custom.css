@@ -153,3 +153,20 @@ a:not(.btn):hover {
     border-color: #9a3412 !important;
     color: #fef08a !important;
 }
+
+/* Import STIX: Spec/Pixel toggle buttons (dbc.Checklist as btn-check) - drop the checkbox padding/margins */
+#stix-search-product .form-check { padding-left: 0; margin: 0; }
+/* Off = white with accent outline (also while focused/hovered, where the theme goes dark navy); on = solid accent. */
+#stix-search-product .btn-check + .btn,
+#stix-search-product .btn-check + .btn:hover,
+#stix-search-product .btn-check:focus + .btn {
+    background-color: #fff !important;
+    color: var(--sololab-accent) !important;
+    border-color: var(--sololab-accent) !important;
+    box-shadow: none !important;
+}
+#stix-search-product .btn-check:checked + .btn,
+#stix-search-product .btn.active {
+    background-color: var(--sololab-accent) !important;
+    color: #fff !important;
+}

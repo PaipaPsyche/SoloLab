@@ -22,7 +22,7 @@ from dash.exceptions import PreventUpdate
 from sololab.dash_app import plotting
 from sololab.dash_app.constants import DEFAULT_PLOT_PREFS, INSTRUMENT_ORDER, rpw_key
 from sololab.dash_app.session_store import session_store
-from sololab.dash_app.utils import format_dt_input, order_rows, parse_dt_input
+from sololab.dash_app.utils import format_dt_input, order_rows, parse_dt_input, register_sources_modal, title_with_sources
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +35,7 @@ STATUS_KEYS = {"stix": "stix", "hfr": "rpw_hfr", "tnr": "rpw_tnr", "epd": "epd"}
 def layout(**kwargs):
     return dbc.Container(
         [
-            html.H3("Combined Plot", className="mt-3"),
+            title_with_sources("Combined Plot", "cp"),
             dbc.Alert(id="cp-alert", is_open=False, dismissable=True, className="mt-2"),
             dbc.Row(
                 [
@@ -86,6 +86,9 @@ def layout(**kwargs):
         ],
         className="pb-5",
     )
+
+
+register_sources_modal("cp")
 
 
 # --- restore persisted settings on page mount -----------------------------------------
@@ -306,7 +309,7 @@ def render_combined_plot(n_clicks, display, date_range_enabled, date_start, date
         hfr_psd = session_store.get(sid, rpw_key("hfr", "psd_final")) if "hfr" in display else None
         tnr_psd = session_store.get(sid, rpw_key("tnr", "psd_final")) if "tnr" in display else None
 
-        epd_data, epd_energies, epd_particle, epd_resample = None, None, "Electron", None
+        epd_data, epd_energies, epd_particle, epd_resample, epd_meta = None, None, "Electron", None, {}
         if "epd" in display:
             epd_meta = session_store.get(sid, "epd_meta") or {}
             epd_particle = epd_meta.get("particle", "Electron")
@@ -341,6 +344,9 @@ def render_combined_plot(n_clicks, display, date_range_enabled, date_start, date
             epd_particle=epd_particle,
             epd_round_label=True,
             epd_resample=epd_resample,
+            epd_mode=type_map.get(epd_p.get("type", "time profiles"), "curve"),
+            epd_inverse_speed=epd_p.get("inverse_speed", False),
+            epd_sensor=epd_meta.get("sensor", "ept"),
             fontsize=fontsize or 6,
             linewidth=linewidth or 1.5,
         )

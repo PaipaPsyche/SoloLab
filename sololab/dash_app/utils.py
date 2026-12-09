@@ -5,6 +5,7 @@ ranges, RPW frequencies and EPD channels in pages/plot_prefs.py).
 import base64
 import contextlib
 import os
+import re
 import shutil
 import tempfile
 from datetime import datetime
@@ -14,6 +15,7 @@ import pandas as pd
 from dash import Input, Output, State, callback, dash_table, html
 from dash.exceptions import PreventUpdate
 
+from sololab.rpw_read import RPW_CDAWEB_BASE_URL, RPW_CDAWEB_L3_TYPES
 from sololab.values import std_date_fmt
 
 # All datetime text inputs in the Dash app (bkg start/end, combined-plot
@@ -100,7 +102,7 @@ def status_badge_content(key, info):
     if not info or not info.get("loaded"):
         return label, "danger", "No data loaded"
     if key == "epd":
-        tooltip = f"Loaded | {info.get('date')} | {info.get('particle')} | {info.get('resample')}"
+        tooltip = f"Loaded | {info.get('date')} | {(info.get('sensor') or 'ept').upper()} | {info.get('particle')} | {info.get('resample')}"
     else:
         tooltip = f"Loaded | {info.get('min_time')} to {info.get('max_time')}"
     return label, "success", tooltip
@@ -200,3 +202,186 @@ def order_rows(display, labels, id_type):
             )
         )
     return rows
+
+
+# Data sources (download-icon button + pop-up) -----------------------------------
+#
+# Each load path stores session_store[f"sources_{code}"] = [{"label", "url"}]
+# (code in stix/hfr/tnr/epd); url is None for uploaded files with no known origin.
+
+SOURCE_LABELS = {"stix": "STIX", "hfr": "RPW-HFR", "tnr": "RPW-TNR", "epd": "EPD"}
+SOURCE_STATUS_KEYS = {"stix": "stix", "hfr": "rpw_hfr", "tnr": "rpw_tnr", "epd": "epd"}
+STIX_DOWNLOAD_URL = "https://datacenter.stix.i4ds.net/download/fits/"
+SOAR_DOWNLOAD_URL = "https://soar.esac.esa.int/soar-sl-tap/data?retrieval_type=LAST_PRODUCT&product_type=SCIENCE&data_item_id="
+
+
+def _span(t0, t1):
+    return f"{t0:%Y-%m-%d %H:%M} - {t1:%H:%M}" if t0.date() == t1.date() else f"{t0:%Y-%m-%d %H:%M} - {t1:%Y-%m-%d %H:%M}"
+
+
+def stix_source(filename, file_id=None):
+    m = re.search(r"solo_(L\w+?)_stix-sci-xray-([a-z]+)\w*?_(\d{8}T\d{6})-(\d{8}T\d{6})", filename or "")
+    url = f"{STIX_DOWNLOAD_URL}{file_id}" if file_id is not None else None
+    if not m:
+        return {"label": f"STIX - {filename}", "url": url}
+    level, kind, t0, t1 = m.groups()
+    t0, t1 = (datetime.strptime(t, "%Y%m%dT%H%M%S") for t in (t0, t1))
+    kind = "spectrogram" if kind.startswith("spec") else "pixel data"
+    return {"label": f"STIX {level} {kind}, {_span(t0, t1)}", "url": url}
+
+
+def rpw_source(filename):
+    m = re.search(r"solo_l3_rpw-(hfr|tnr)-surv-flux_(\d{8})_v\d+\.cdf", filename or "")
+    if not m:
+        return {"label": f"RPW - {filename}", "url": None}
+    data_type, day = m.group(1), datetime.strptime(m.group(2), "%Y%m%d")
+    return {
+        "label": f"RPW-{data_type.upper()} L3, {day:%Y-%m-%d}",
+        "url": f"{RPW_CDAWEB_BASE_URL}/{RPW_CDAWEB_L3_TYPES[data_type]}/{day:%Y}/{m.group(0)}",
+    }
+
+
+EPD_CDAWEB_L2_URL = "https://cdaweb.gsfc.nasa.gov/pub/data/solar-orbiter/epd/science/l2"
+
+
+def _epd_days(first_day, last_day):
+    return pd.date_range(pd.Timestamp(first_day).normalize(), pd.Timestamp(last_day).normalize(), freq="D")
+
+
+def _epd_product(sensor, viewing, day):
+    """SOAR product name, e.g. "het-sun-rates"; STEP switched to "main" after 2021-10-22."""
+    if sensor == "step":
+        return "step-main" if day > pd.Timestamp("2021-10-22") else "step-rates"
+    return f"{sensor}-{viewing}-rates"
+
+
+def epd_sources(first_day, last_day, viewing="sun", sensor="ept"):
+    return [
+        {
+            "label": f"EPD-{sensor.upper()} L2{'' if sensor == 'step' else f' ({viewing})'}, {d:%Y-%m-%d}",
+            "url": f"{SOAR_DOWNLOAD_URL}solo_L2_epd-{_epd_product(sensor, viewing, d)}_{d:%Y%m%d}",
+        }
+        for d in _epd_days(first_day, last_day)
+    ]
+
+
+def _epd_cdaweb_fill_cache(sensor, viewing, days, cache_dir):
+    """Fallback when SOAR is unreachable: CDAWeb mirrors the same EPD L2 CDFs
+    (lower-case names); save them under SOAR's names so epd_load finds them."""
+    import glob
+    import urllib.request
+
+    folder = os.path.join(cache_dir, "l2", "epd", sensor)
+    os.makedirs(folder, exist_ok=True)
+    for day in days:
+        prod = _epd_product(sensor, viewing, day)
+        if glob.glob(os.path.join(folder, f"solo_L2_epd-{prod}_{day:%Y%m%d}_V*.cdf")):
+            continue
+        url = f"{EPD_CDAWEB_L2_URL}/{sensor}/{prod.split('-', 1)[1]}/{day:%Y}/"
+        with urllib.request.urlopen(url, timeout=60) as resp:
+            names = sorted(set(re.findall(rf"solo_l2_epd-{prod}_{day:%Y%m%d}_v\d+\.cdf", resp.read().decode())))
+        if not names:
+            continue
+        dest = os.path.join(folder, re.sub(r"_v(\d+)\.cdf$", r"_V\1.cdf", names[-1].replace("solo_l2", "solo_L2")))
+        with urllib.request.urlopen(url + names[-1], timeout=600) as resp, open(dest + ".part", "wb") as f:
+            shutil.copyfileobj(resp, f)
+        os.replace(dest + ".part", dest)
+
+
+def load_epd(sensor, viewing, first_day, last_day, cache_dir):
+    """solo_epd_loader for any supported sensor -> (df_ions, df_electrons, energies),
+    always in EPT's shape: ("Ion_Flux", "Ion_Flux_<i>") / ("Electron_Flux", ...)
+    columns and Ion_/Electron_Bins_* energies. HET's protons ("H_*") and STEP's
+    Magnet (ions) / calc_electrons (electrons) averages are renamed onto those,
+    so every plotting/background function stays sensor-agnostic."""
+    from solo_epd_loader import calc_electrons, epd_load
+
+    days = _epd_days(first_day, last_day)
+    kw = dict(sensor=sensor, level="l2", startdate=int(f"{days[0]:%Y%m%d}"), enddate=int(f"{days[-1]:%Y%m%d}"), path=cache_dir)
+    if sensor == "step":
+        kw["only_averages"] = True
+    else:
+        kw["viewing"] = viewing
+    try:
+        out = epd_load(autodownload=True, **kw)
+    except OSError:  # SOAR unreachable (URLError / connection reset are OSErrors)
+        _epd_cdaweb_fill_cache(sensor, viewing, days, cache_dir)
+        out = epd_load(autodownload=False, **kw)
+
+    where = f"{days[0]:%Y-%m-%d}" + (f" to {days[-1]:%Y-%m-%d}" if len(days) > 1 else "")
+    if sensor == "step":
+        df, meta = out
+        if len(df) == 0:
+            raise FileNotFoundError(f"No EPD-STEP data for {where}.")
+        df = calc_electrons(df, meta, only_averages=True)
+
+        def block(src, dst, n):
+            cols = df[[f"{src}_Flux_{i}" for i in range(n)]]
+            return pd.concat({f"{dst}_Flux": cols.set_axis([f"{dst}_Flux_{i}" for i in range(n)], axis=1)}, axis=1)
+
+        energies = {f"Ion_{k}": meta[k] for k in ("Bins_Text", "Bins_Low_Energy", "Bins_Width")}
+        energies.update({k: meta[k] for k in ("Electron_Bins_Text", "Electron_Bins_Low_Energy", "Electron_Bins_Width")})
+        return (
+            block("Magnet_Avg", "Ion", len(meta["Bins_Low_Energy"])),
+            block("Electron_Avg", "Electron", len(meta["Electron_Bins_Low_Energy"])),
+            energies,
+        )
+    df_p, df_e, energies = out
+    # epd_load returns ([], [], []) instead of raising when no file exists
+    if isinstance(df_p, list) or isinstance(df_e, list):
+        raise FileNotFoundError(f"No EPD-{sensor.upper()} data for {where} (viewing='{viewing}').")
+    if sensor == "het":
+        df_p = df_p.rename(columns=lambda c: re.sub(r"^H_", "Ion_", c))
+        energies = {re.sub(r"^H_", "Ion_", k): v for k, v in energies.items()}
+    return df_p, df_e, energies
+
+
+def title_with_sources(title, prefix):
+    """Page title + small download-icon button opening the data-sources pop-up.
+    Pair with register_sources_modal(prefix)."""
+    return html.Div(
+        [
+            html.H3(title, className="mb-0"),
+            dbc.Button(
+                html.I(className="bi bi-download"), id=f"{prefix}-src-btn", size="sm",
+                color="secondary", outline=True, title="Download the data used",
+            ),
+            dbc.Modal(
+                [dbc.ModalHeader(dbc.ModalTitle("Data sources")), dbc.ModalBody(id=f"{prefix}-src-body")],
+                id=f"{prefix}-src-modal", is_open=False,
+            ),
+        ],
+        className="d-flex align-items-center gap-2 mt-3",
+    )
+
+
+def sources_list(sid, status):
+    from sololab.dash_app.session_store import session_store
+
+    items = []
+    for code, label in SOURCE_LABELS.items():
+        if not (status or {}).get(SOURCE_STATUS_KEYS[code], {}).get("loaded"):
+            continue
+        srcs = session_store.get(sid, f"sources_{code}") or []
+        if not srcs:
+            items.append(html.Li(f"{label}: source not recorded (loaded before this feature)", className="text-muted"))
+        for src in srcs:
+            items.append(html.Li(html.A(src["label"], href=src["url"], target="_blank") if src.get("url") else src["label"]))
+    if not items:
+        return html.Div("No data loaded yet.", className="text-muted")
+    return [html.Div("Files behind the currently loaded data:", className="small text-muted mb-2"), html.Ul(items, className="mb-0")]
+
+
+def register_sources_modal(prefix):
+    @callback(
+        Output(f"{prefix}-src-modal", "is_open"),
+        Output(f"{prefix}-src-body", "children"),
+        Input(f"{prefix}-src-btn", "n_clicks"),
+        State("session-id", "data"),
+        State("instrument-status-store", "data"),
+        prevent_initial_call=True,
+    )
+    def _open_sources(n_clicks, sid, status):
+        if not n_clicks:
+            raise PreventUpdate
+        return True, sources_list(sid, status)

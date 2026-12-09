@@ -13,6 +13,7 @@ import glob
 import logging
 import os
 import re
+import warnings
 from datetime import date, datetime, timedelta
 
 import dash
@@ -24,9 +25,11 @@ from dash.exceptions import PreventUpdate
 
 from sololab import rpw_read, stix_read
 from sololab.dash_app import plotting
-from sololab.dash_app.constants import EPD_CACHE_DIR, EPD_PARTICLE_OPTIONS, EPD_RESAMPLE_OPTIONS, rpw_key
+from sololab.dash_app.constants import (
+    EPD_CACHE_DIR, EPD_PARTICLE_OPTIONS, EPD_PLOT_TYPE_OPTIONS, EPD_RESAMPLE_OPTIONS, EPD_SENSOR_HELP, EPD_SENSOR_OPTIONS, EPD_VIEWING_OPTIONS, rpw_key,
+)
 from sololab.dash_app.session_store import session_store
-from sololab.dash_app.utils import format_dt_input, order_rows
+from sololab.dash_app.utils import epd_sources, format_dt_input, load_epd, order_rows, register_sources_modal, rpw_source, stix_source, title_with_sources
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +47,8 @@ STIX_RANGES_DEFAULT = ["6-10", "12-25"]
 TNR_MIN_KHZ = 50
 EPD_RESAMPLE_DEFAULT = "5min"  # 1min is spiky for quiet-day EPT counts
 MAX_WINDOW_MIN = 7 * 24 * 60
-AUTO_BKG_WINDOW = "5min"  # STIX
+AUTO_BKG_WINDOW = "5min"  # default / EPD minimum
+STIX_BKG_WINDOW = "1min"  # STIX is fast (0.5-20 s bins): short quiet gaps are enough
 RPW_BKG_WINDOW = "15min"  # wider: RPW bursts/drifts outlast 5 min, which biased the bkg high
 EPD_BKG_MIN_POINTS = 5  # EPD window = max(5 min, 5 resampled points)
 
@@ -52,7 +56,14 @@ EPD_BKG_MIN_POINTS = 5  # EPD window = max(5 min, 5 resampled points)
 def layout(**kwargs):
     return dbc.Container(
         [
-            html.H3("Auto Plot", className="mt-3"),
+            title_with_sources("Auto Plot", "ap"),
+            html.P(
+                "Pick a start date/time, a window length and the instruments, then press AUTO PLOT: "
+                "the data covering the whole window is downloaded (joining files or days when needed) "
+                "and plotted as one stacked figure. Advanced settings hold the panel order, "
+                "per-instrument options and automatic background subtraction.",
+                className="text-muted",
+            ),
             dbc.Alert(id="ap-alert", is_open=False, dismissable=True, className="mt-2"),
             dbc.Row(
                 [
@@ -89,7 +100,7 @@ def _controls():
             value=["stix", "hfr", "tnr", "epd"],
             inline=True, className="mb-3", **keep,
         ),
-        dbc.Button("⚡ AUTO PLOT", id="ap-plot-btn", className="w-100 btn-autoplot"),
+        dbc.Button("AUTO PLOT", id="ap-plot-btn", className="w-100 btn-autoplot"),
         html.Div(id="ap-notes", className="small text-muted mt-2"),
         html.Hr(),
         dbc.Button("Advanced settings ▾", id="ap-adv-toggle", color="link", className="p-0"),
@@ -97,8 +108,9 @@ def _controls():
             [
                 dbc.Checkbox(id="ap-auto-bkg", label="Auto-bkg", value=False, className="mt-2", **keep),
                 html.Div(
-                    "Per energy/frequency channel, the lowest moving median inside the window is subtracted "
-                    "(window: STIX 5 min, RPW 15 min, EPD max(5 min, 5 resampled points)).",
+                    "Moving median over every channel; the window whose channel medians have the smallest "
+                    "norm is the background for all channels "
+                    "(window: STIX 1 min, RPW 15 min, EPD max(5 min, 5 resampled points)).",
                     className="small text-muted",
                 ),
                 html.Div(
@@ -122,13 +134,32 @@ def _controls():
                 html.H6("EPD", className="mt-3"),
                 dbc.Row(
                     [
+                        dbc.Col([html.Label("Sensor"), dbc.Select(id="ap-epd-sensor", options=EPD_SENSOR_OPTIONS, value="ept", size="sm", **keep)]),
+                        dbc.Col(
+                            [html.Label("Viewing"), dbc.Select(id="ap-epd-viewing", options=EPD_VIEWING_OPTIONS, value="sun", size="sm", **keep)],
+                            id="ap-epd-viewing-col",
+                        ),
+                    ],
+                    className="g-2",
+                ),
+                dbc.Row(
+                    [
                         dbc.Col([html.Label("Particle"), dbc.Select(id="ap-epd-particle", options=EPD_PARTICLE_OPTIONS, value="Electron", size="sm", **keep)]),
                         dbc.Col([html.Label("Resample"), dbc.Select(id="ap-epd-resample", options=EPD_RESAMPLE_OPTIONS, value=EPD_RESAMPLE_DEFAULT, size="sm", **keep)]),
                     ],
                     className="g-2",
                 ),
+                html.Label("Plot type", className="mt-1"),
+                dbc.Select(id="ap-epd-plot-type", options=EPD_PLOT_TYPE_OPTIONS, value="time profiles", size="sm", **keep),
                 html.Div(
-                    "EPT, sun viewing: 3 channels evenly spaced in the lower-energy half of the bins, 2 in the upper half.",
+                    dbc.Checkbox(id="ap-epd-inverse-speed", label="Inverse speed (c/v on the y axis)", value=False, **keep),
+                    id="ap-epd-inverse-speed-row",
+                    style={"display": "none"},
+                    className="mt-1",
+                ),
+                html.Div(
+                    "Time profiles: 3 channels evenly spaced in the lower-energy half of the bins, 2 in the upper half. "
+                    f"Spectrogram: every channel. {EPD_SENSOR_HELP}",
                     className="small text-muted mt-1",
                 ),
             ],
@@ -136,6 +167,9 @@ def _controls():
             is_open=False,
         ),
     ]
+
+
+register_sources_modal("ap")
 
 
 @callback(Output("ap-adv", "is_open"), Input("ap-adv-toggle", "n_clicks"), State("ap-adv", "is_open"), prevent_initial_call=True)
@@ -208,10 +242,14 @@ def _stix_fetch(start, end):
         results = stix_read.stix_query_science_files(start.strftime(fmt), end.strftime(fmt), "xray-l1")
     if not results:
         raise FileNotFoundError("no STIX files on the Data Center for this window")
-    counts = [stix_read.stix_create_counts(stix_read.stix_download_file(r["file_id"], STIX_CACHE_DIR)) for r in latest_versions(results)]
+    counts, sources = [], []
+    for r in latest_versions(results):
+        path = stix_read.stix_download_file(r["file_id"], STIX_CACHE_DIR)
+        counts.append(stix_read.stix_create_counts(path))
+        sources.append(stix_source(os.path.basename(path), r["file_id"]))
     joined = counts[0] if len(counts) == 1 else stix_read.stix_combine_counts(counts, force=True)
     joined["time"] = np.asarray(joined["time"])
-    return joined
+    return joined, sources
 
 
 def _rpw_day_path(day, data_type):
@@ -238,37 +276,39 @@ def join_psds(psds):
 def _rpw_fetch(start, end, data_type):
     last = (end - timedelta(microseconds=1)).date()
     days = [start.date() + timedelta(days=k) for k in range((last - start.date()).days + 1)]
-    psds, missing = [], []
+    psds, missing, sources = [], [], []
     for day in days:
         try:
-            data = rpw_read.rpw_get_data(_rpw_day_path(day, data_type))
-            psds.append(rpw_read.rpw_create_PSD(data, which_freqs="non_zero"))
+            path = _rpw_day_path(day, data_type)
+            psds.append(rpw_read.rpw_create_PSD(rpw_read.rpw_get_data(path), which_freqs="non_zero"))
+            sources.append(rpw_source(os.path.basename(path)))
         except FileNotFoundError:
             missing.append(f"{day}")
     if not psds:
         raise FileNotFoundError(f"no RPW-{data_type.upper()} L3 files on CDAWeb for {', '.join(missing)}")
-    return join_psds(psds)
+    return join_psds(psds), sources
 
 
 def epd_channels(n):
     """3 channels evenly spaced in the lower half of n bins, 2 in the upper half."""
     h = n // 2
-    return [int(h * (j + 0.5) / 3) for j in range(3)] + [h + int((n - h) * (j + 0.5) / 2) for j in range(2)]
+    # sorted set: HET has only 4 electron bins, where the picks would repeat
+    return sorted({int(h * (j + 0.5) / 3) for j in range(3)} | {h + int((n - h) * (j + 0.5) / 2) for j in range(2)})
 
 
-def _epd_fetch(start, end):
-    from solo_epd_loader import epd_load
+@callback(
+    Output("ap-epd-inverse-speed-row", "style"),
+    Output("ap-epd-viewing-col", "style"),
+    Input("ap-epd-plot-type", "value"),
+    Input("ap-epd-sensor", "value"),
+)
+def toggle_epd_controls(plot_type, sensor):
+    show = {"display": "block"}
+    hide = {"display": "none"}
+    return show if plot_type == "spectrogram" else hide, hide if sensor == "step" else show
 
-    df_p, df_e, energies = epd_load(
-        sensor="ept", level="l2", startdate=int(f"{start:%Y%m%d}"), enddate=int(f"{end:%Y%m%d}"),
-        viewing="sun", path=EPD_CACHE_DIR, autodownload=True,
-    )
-    if isinstance(df_e, list) or isinstance(df_p, list):
-        raise FileNotFoundError("no EPD data for this window (viewing='sun')")
-    return df_p, df_e, energies
 
-
-def _get_or_fetch(code, sid, status, start, end, particle="Electron"):
+def _get_or_fetch(code, sid, status, start, end, particle="Electron", sensor="ept", viewing="sun"):
     """Returns (data, status_entry_or_None). Reuses loaded session data when it
     already covers [start, end]; otherwise downloads and stores the result as
     the instrument's loaded data (status entry returned so the caller can
@@ -277,8 +317,9 @@ def _get_or_fetch(code, sid, status, start, end, particle="Electron"):
         cur = session_store.get(sid, "stix_counts_final") if status.get("stix", {}).get("loaded") else None
         if cur is not None and _covers(cur["time"], start, end):
             return cur, None
-        counts = _stix_fetch(start, end)
+        counts, sources = _stix_fetch(start, end)
         session_store.set(sid, "stix_counts_final", counts)
+        session_store.set(sid, "sources_stix", sources)
         session_store.set(sid, "stix_meta", {"bkg_file_enabled": False, "bkg_time_enabled": False, "bkg_poll_function": "mean"})
         return counts, {
             "loaded": True, "min_time": format_dt_input(min(counts["time"])),
@@ -289,8 +330,9 @@ def _get_or_fetch(code, sid, status, start, end, particle="Electron"):
         cur = session_store.get(sid, key) if status.get(f"rpw_{code}", {}).get("loaded") else None
         if cur is not None and _covers(cur["time"], start, end):
             return cur, None
-        psd = _rpw_fetch(start, end, code)
+        psd, sources = _rpw_fetch(start, end, code)
         session_store.set(sid, key, psd)
+        session_store.set(sid, f"sources_{code}", sources)
         session_store.set(sid, rpw_key(code, "meta"), {"bkg_option": 0, "bkg_poll_function": "median"})
         return psd, {
             "loaded": True, "min_time": format_dt_input(min(psd["time"])),
@@ -299,22 +341,30 @@ def _get_or_fetch(code, sid, status, start, end, particle="Electron"):
     # epd
     final_key = "epd_electrons_final" if particle == "Electron" else "epd_protons_final"
     meta = session_store.get(sid, "epd_meta") or {}
-    cur = session_store.get(sid, final_key) if status.get("epd", {}).get("loaded") and meta.get("particle") == particle else None
+    same = (meta.get("particle"), meta.get("sensor", "ept"), meta.get("viewing", "sun")) == (particle, sensor, viewing)
+    cur = session_store.get(sid, final_key) if status.get("epd", {}).get("loaded") and same else None
     if cur is not None and _covers(cur.index, start, end):
         return (cur, session_store.get(sid, "epd_energies")), None
-    df_p, df_e, energies = _epd_fetch(start, end)
+    df_p, df_e, energies = load_epd(sensor, viewing, start, end - timedelta(microseconds=1), EPD_CACHE_DIR)
+    session_store.set(sid, "sources_epd", epd_sources(start, end - timedelta(microseconds=1), viewing, sensor))
     df = df_e if particle == "Electron" else df_p
     for name, val in (("epd_protons_df", df_p), ("epd_electrons_df", df_e), ("epd_energies", energies), (final_key, df)):
         session_store.set(sid, name, val)
     day = f"{start:%Y-%m-%d}"
-    session_store.set(sid, "epd_meta", {"date": day, "particle": particle, "resample": EPD_RESAMPLE_DEFAULT, "bkg_enabled": False, "bkg_poll_function": "mean"})
-    return (df, energies), {"loaded": True, "date": day, "particle": particle, "resample": EPD_RESAMPLE_DEFAULT, "bkg_enabled": False}
+    info = {"sensor": sensor, "viewing": viewing}
+    session_store.set(sid, "epd_meta", {"date": day, "particle": particle, "resample": EPD_RESAMPLE_DEFAULT, "bkg_enabled": False, "bkg_poll_function": "mean", **info})
+    return (df, energies), {"loaded": True, "date": day, "particle": particle, "resample": EPD_RESAMPLE_DEFAULT, "bkg_enabled": False, **info}
 
 
 def auto_bkg(times, values, window=AUTO_BKG_WINDOW):
-    """values: (time, channel). Per channel, the lowest moving median over
-    `window` (each channel may pick a different window) and the std of that
-    same window. Only full windows count, so a lone early sample can't win."""
+    """values: (time, channel). Moving median of every channel over `window`;
+    the ONE window whose vector of channel medians has the smallest L2 norm
+    is the background for all channels (plus each channel's std in it).
+    Each channel is first expressed relative to its own quietest level,
+    (median - min) / min, so bright channels don't decide alone: with a
+    plain norm, STIX 4-6 keV picked a window where 6-10 keV was still 21
+    cts/s above its quiet level and the curves' zeros didn't line up.
+    Only full windows count, so a lone early sample can't win."""
     df = pd.DataFrame(np.asarray(values, dtype=float), index=pd.DatetimeIndex(pd.to_datetime(np.asarray(times)))).sort_index()
     full = df.index >= df.index[0] + pd.Timedelta(window)
     if not full.any():  # window shorter than 5 min - fall back to the whole window
@@ -322,9 +372,16 @@ def auto_bkg(times, values, window=AUTO_BKG_WINDOW):
     roll = df.rolling(window)
     med = roll.median().to_numpy()[full]
     std = roll.std().to_numpy()[full]
-    pos = np.argmin(np.where(np.isnan(med), np.inf, med), axis=0)
-    cols = np.arange(df.shape[1])
-    return np.nan_to_num(med[pos, cols]), np.nan_to_num(std[pos, cols])
+    lo = np.nanmin(np.where(np.isnan(med), np.inf, med), axis=0)
+    with warnings.catch_warnings():  # all-zero channels -> "All-NaN slice"; handled just below
+        warnings.simplefilter("ignore", RuntimeWarning)
+        typical = np.nanmedian(np.where(med > 0, med, np.nan), axis=0)
+    scale = np.where(lo > 0, lo, np.where(typical > 0, typical, 1.0))  # channels that touch 0
+    with np.errstate(invalid="ignore"):
+        norm = np.sqrt(np.nansum(((med - lo) / scale) ** 2, axis=1))
+    norm[np.all(np.isnan(med), axis=1)] = np.inf
+    i = int(np.argmin(norm))
+    return np.nan_to_num(med[i]), np.nan_to_num(std[i])
 
 
 def _in_window(times, start, end):
@@ -338,9 +395,11 @@ def _apply_auto_bkg(code, d, start, end, particle, resample=None):
     if code == "stix":
         cps = np.asarray(d["counts_per_sec"], dtype=float)
         m = _in_window(d["time"], start, end)
-        bkg, std = auto_bkg(np.asarray(d["time"])[m], cps[m])
+        bkg, std = auto_bkg(np.asarray(d["time"])[m], cps[m], STIX_BKG_WINDOW)
         payload = {"mean_energy": d["mean_energy"], "background": bkg, "background_std": std}
-        return {**d, "counts_per_sec": np.clip(cps - bkg, 0, None)}, payload
+        # no per-channel clip: clipping before the energy bands are summed biases
+        # wide bands upward; the plot floors the summed curve at 1 instead
+        return {**d, "counts_per_sec": cps - bkg}, payload
     if code in ("hfr", "tnr"):
         v = np.asarray(d["v"], dtype=float)
         m = _in_window(d["time"], start, end)
@@ -404,12 +463,17 @@ def _gap_note(code, data, start, end):
     State("ap-rpw-invert", "value"),
     State("ap-epd-particle", "value"),
     State("ap-epd-resample", "value"),
+    State("ap-epd-sensor", "value"),
+    State("ap-epd-viewing", "value"),
+    State("ap-epd-plot-type", "value"),
+    State("ap-epd-inverse-speed", "value"),
     State("ap-auto-bkg", "value"),
     State("session-id", "data"),
     State("instrument-status-store", "data"),
     prevent_initial_call=True,
 )
-def auto_plot(n_clicks, date_str, time_str, window, selected, order, stix_ranges, stix_smooth, tnr_extend, rpw_invert, epd_particle, epd_resample, use_auto_bkg, sid, status):
+def auto_plot(n_clicks, date_str, time_str, window, selected, order, stix_ranges, stix_smooth, tnr_extend, rpw_invert, epd_particle, epd_resample,
+              epd_sensor, epd_viewing, epd_plot_type, epd_inverse_speed, use_auto_bkg, sid, status):
     if not n_clicks:
         raise PreventUpdate
     nu = dash.no_update
@@ -435,7 +499,7 @@ def auto_plot(n_clicks, date_str, time_str, window, selected, order, stix_ranges
     data, notes, errors = {}, [], []
     for code in selected:
         try:
-            d, entry = _get_or_fetch(code, sid, status, start, end, epd_particle or "Electron")
+            d, entry = _get_or_fetch(code, sid, status, start, end, epd_particle or "Electron", epd_sensor or "ept", epd_viewing or "sun")
         except Exception as exc:  # noqa: BLE001 - one instrument failing shouldn't block the others
             logger.exception("Auto plot fetch failed for %s", code)
             errors.append(f"{LABELS[code]}: {exc}")
@@ -496,6 +560,10 @@ def auto_plot(n_clicks, date_str, time_str, window, selected, order, stix_ranges
             epd_channels=epd_channels(len(epd_energies[f"{epd_particle}_Bins_Text"])) if epd_df is not None else (),
             epd_particle=epd_particle,
             epd_resample=epd_resample or EPD_RESAMPLE_DEFAULT,
+            epd_zero_as_gap=True,
+            epd_mode="spec" if epd_plot_type == "spectrogram" else "curve",
+            epd_inverse_speed=bool(epd_inverse_speed),
+            epd_sensor=epd_sensor or "ept",
             fontsize=11,
             linewidth=1.5,
             height_per_panel=200,
@@ -505,7 +573,7 @@ def auto_plot(n_clicks, date_str, time_str, window, selected, order, stix_ranges
         return nu, nu, str(exc), "danger", True, status_out, nu, nu
 
     if use_auto_bkg:
-        notes = notes + ["Auto-bkg subtracted (lowest moving median per channel)."]
+        notes = notes + ["Auto-bkg subtracted (moving-median window with the lowest norm)."]
     if errors:
         return fig, notes, "Skipped - " + " | ".join(errors), "warning", True, status_out, bkg_style, bkg_buttons
     return fig, notes, "", "success", False, status_out, bkg_style, bkg_buttons
@@ -542,13 +610,19 @@ def plot_auto_bkg(n_clicks_list, sid):
 
 if __name__ == "__main__":
     assert epd_channels(34) == [2, 8, 14, 21, 29]
+    assert epd_channels(4) == [0, 1, 2, 3]
+    # 1 MeV electron: gamma = 2.957, c/v = 1.063 (classical sqrt(m/2E) would give 0.51); 1 MeV proton: c/v = 21.7
+    assert np.allclose(plotting.epd_inverse_speed([1.0, 1.0], "Electron"), 1.0630, atol=1e-3)
+    assert np.isclose(plotting.epd_inverse_speed(1.0, "Ion"), 21.68, atol=0.01)
     assert move_in_order(["epd", "tnr", "hfr", "stix"], ["epd", "hfr", "stix"], "hfr", "up") == ["hfr", "tnr", "epd", "stix"]
     a = {"time": np.array(["2024-01-01T00:00", "2024-01-01T00:01"], dtype="datetime64[us]"), "frequency": np.array([2.0, 1.0]), "v": np.array([[1, 2], [3, 4]])}
     b = {"time": np.array(["2024-01-01T00:01", "2024-01-01T00:02"], dtype="datetime64[us]"), "frequency": np.array([1.0, 2.0, 3.0]), "v": np.array([[5, 6], [7, 8], [0, 0]])}
     tt = pd.date_range("2024-01-01", periods=20, freq="1min")
-    vals = np.column_stack([np.r_[np.full(10, 5.0), np.full(10, 1.0)], np.r_[np.full(10, 2.0), np.full(10, 9.0)]])
+    vals = np.column_stack([np.r_[np.full(10, 100.0), np.full(10, 120.0)], np.r_[np.full(10, 50.0), np.full(10, 2.0)]])
     bk, _ = auto_bkg(tt, vals)
-    assert bk.tolist() == [1.0, 2.0], bk  # each channel picks its own quietest window
+    # one shared window, chosen relative to each channel's quiet level: (120, 2) is
+    # 20% above A's quietest and B at its quietest; a plain norm would pick (100, 50)
+    assert bk.tolist() == [120.0, 2.0], bk
     rs = [{"observation_time_range": ["a", "b"], "url": "x_V02_1.fits"}, {"observation_time_range": ["a", "b"], "url": "x_V04_2.fits"}, {"observation_time_range": ["c", "d"], "url": "y_V01_3.fits"}]
     assert [r["url"] for r in latest_versions(rs)] == ["x_V04_2.fits", "y_V01_3.fits"]
     j = join_psds([a, b])

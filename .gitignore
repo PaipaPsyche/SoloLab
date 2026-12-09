@@ -19,3 +19,4 @@ data/
 
 # Local Claude Code session config (machine-specific)
 .claude/
+.codegraph/
