@@ -6,6 +6,7 @@ Run locally with:
 Deploy with:
     gunicorn sololab.dash_app.app:server
 """
+import itertools
 import logging
 import os
 import threading
@@ -39,7 +40,37 @@ _background_callback_cache_dir = os.environ.get(
     "SOLOLAB_CALLBACK_CACHE_DIR",
     os.path.join(os.path.dirname(__file__), ".callback_cache"),
 )
-background_callback_manager = DiskcacheManager(diskcache.Cache(_background_callback_cache_dir))
+class _ThreadDiskcacheManager(DiskcacheManager):
+    """Runs background jobs in a thread of this process instead of a new one.
+    On Windows multiprocess can only spawn, so every job re-imported the whole
+    app (~25 s) before starting; Linux forks, which is cheap. Threads can't be
+    killed, so cancelling (e.g. re-clicking Run) only drops the old job's
+    result - it still finishes in the background."""
+
+    _threads = {}
+    _ids = itertools.count(1)
+
+    def call_job_fn(self, key, job_fn, args, context):
+        job = next(self._ids)
+        thread = threading.Thread(target=job_fn, args=(key, self._make_progress_key(key), args, context), daemon=True)
+        self._threads[job] = thread
+        thread.start()
+        return job
+
+    def terminate_job(self, job):
+        if job is not None:
+            self._threads.pop(int(job), None)
+
+    def terminate_unhealthy_job(self, job):
+        return False
+
+    def job_running(self, job):
+        thread = self._threads.get(int(job)) if job else None
+        return bool(thread and thread.is_alive())
+
+
+_manager_class = _ThreadDiskcacheManager if os.name == "nt" else DiskcacheManager
+background_callback_manager = _manager_class(diskcache.Cache(_background_callback_cache_dir))
 
 app = dash.Dash(
     __name__,
@@ -161,7 +192,7 @@ sidebar = html.Div(
             [
                 html.Div("Imaging", className="sidebar-section-title"),
                 dbc.Nav(
-                    [dbc.NavLink("STIX Imaging", href="/imaging/stix", active="exact")],
+                    [dbc.NavLink("STIX+EUI Imaging", href="/imaging/stix", active="exact")],
                     vertical=True,
                     pills=True,
                 ),

@@ -14,6 +14,7 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
 from sololab import values
+from sololab.stix_read import stix_attenuator_periods
 
 # ---------------------------------------------------------------------------
 # shared helpers
@@ -108,6 +109,19 @@ _HIGHLIGHT_COLORS = ["orange", "cyan", "magenta", "yellow", "lime"]
 _ENERGY_BAND_COLORS = ["red", "blue", "green", "orange", "cyan", "magenta"]
 
 
+def _add_attenuator_marks(fig, counts, style, **where):
+    """Marks STIX attenuator-in periods: style="curve" shades them light
+    transparent yellow (lightcurves), style="spec" draws thin black dashed
+    lines at each start and end (spectrograms). `where` is passed on to
+    add_vrect/add_vline (row/col for subplot figures)."""
+    for t0, t1 in stix_attenuator_periods(counts):
+        if style == "curve":
+            fig.add_vrect(x0=t0, x1=t1, fillcolor="yellow", opacity=0.25, line_width=0, layer="below", **where)
+        else:
+            for t in (t0, t1):
+                fig.add_vline(x=t, line=dict(color="black", width=1, dash="dash"), **where)
+
+
 def _add_interval_highlights(fig, highlight_intervals, data_time=None):
     """Draws a fig.add_vrect per (start, end) interval, color-cycled and
     labeled #0/#1/... so multiple intervals (e.g. Sequence mode's tiles)
@@ -186,6 +200,7 @@ def stix_spectrogram_figure(
     if date_range:
         fig.update_xaxes(range=list(date_range))
     fig.update_layout(height=height, margin=dict(l=60, r=20, t=30, b=40))
+    _add_attenuator_marks(fig, counts, "spec")
     _add_interval_highlights(fig, highlight_intervals, data_time=None if date_range else time)
     return fig
 
@@ -231,7 +246,9 @@ def stix_counts_traces(
 
     plot_groups = []
     if integrate_bins:
-        for e_low, e_high in integrate_bins:
+        # Lowest energy first, so colours follow _ENERGY_BAND_COLORS by energy
+        # (lowest red, then blue, ...) whatever order the user typed them in.
+        for e_low, e_high in sorted(integrate_bins):
             e_idx = np.logical_and(mean_e >= e_low, mean_e <= e_high)
             if not np.any(e_idx):
                 continue
@@ -297,6 +314,7 @@ def stix_counts_figure(
         rangemode="tozero" if not ylogscale else None,
     )
     fig.update_layout(height=height, margin=dict(l=60, r=20, t=30, b=40))
+    _add_attenuator_marks(fig, counts, "curve")
     return fig
 
 
@@ -350,6 +368,7 @@ def stix_overlay_figure(
     if date_range:
         fig.update_xaxes(range=list(date_range))
     fig.update_layout(height=height, margin=dict(l=60, r=60, t=30, b=40))
+    _add_attenuator_marks(fig, counts, "spec")
     _add_interval_highlights(fig, highlight_intervals, data_time=None if date_range else counts["time"])
     return fig
 
@@ -420,7 +439,9 @@ def _stix_image_traces(results, mode="heatmap", legend=True, levels=_DEFAULT_CON
         ]
     levels = levels or _DEFAULT_CONTOUR_LEVELS
     traces = []
-    for i, result in enumerate(results):
+    # Lowest energy first: lowest range is always red, next blue, ... (same
+    # colour per band as the lightcurve, see stix_counts_traces).
+    for i, result in enumerate(sorted(results, key=lambda r: tuple(r["energy_range"]))):
         x, y, z = result["x_arcsec"], result["y_arcsec"], result["image"]
         peak = np.nanmax(z)
         e_lo, e_hi = result["energy_range"]
@@ -492,11 +513,43 @@ def stix_imaging_figure(results, mode="heatmap", height=500, levels=_DEFAULT_CON
     return fig
 
 
-def stix_imaging_mosaic_figure(results_per_tile, mode="contour", cols=3, height_per_row=300, levels=_DEFAULT_CONTOUR_LEVELS):
+def _eui_background_trace(overlay):
+    z = overlay["eui_log"]
+    zmin, zmax = np.nanpercentile(z, [2, 99.5])
+    return go.Heatmap(
+        x=overlay["x_arcsec"], y=overlay["y_arcsec"], z=z,
+        colorscale="gray", zmin=zmin, zmax=zmax, showscale=False, name=overlay["eui_label"],
+    )
+
+
+def stix_eui_overlay_figure(overlay, height=500, levels=_DEFAULT_CONTOUR_LEVELS):
+    """overlay: stix_imaging.eui_overlay's return dict for one interval
+    (overlay["stix"] = one list of results). EUI as a grey log background,
+    STIX as contours (always contours: a heatmap would hide EUI), both in
+    Helioprojective arcsec as seen from Solar Orbiter."""
+    fig = go.Figure([_eui_background_trace(overlay), *_stix_image_traces(overlay["stix"], "contour", levels=levels)])
+    fig.update_xaxes(title="Helioprojective Tx [arcsec]", scaleanchor="y", scaleratio=1, constrain="domain")
+    fig.update_yaxes(title="Helioprojective Ty [arcsec]", constrain="domain")
+    first = overlay["stix"][0]
+    t0, t1 = first["time_range"]
+    ranges = ", ".join(f"{lo:.0f}-{hi:.0f}" for lo, hi in (r["energy_range"] for r in overlay["stix"]))
+    fig.update_layout(
+        title=f"STIX {first['algorithm']} {ranges} keV ({t0.iso[11:19]}-{t1.iso[11:19]}) on {overlay['eui_label']}",
+        height=height, margin=dict(l=60, r=20, t=40, b=40),
+    )
+    return fig
+
+
+def stix_imaging_mosaic_figure(
+    results_per_tile, mode="contour", cols=3, height_per_row=300, levels=_DEFAULT_CONTOUR_LEVELS, eui_overlay=None,
+):
     """results_per_tile: list[list[dict]], one inner list per Sequence-mode
     tile (same shape each result dict as stix_imaging_figure's). Lays every
     tile out as a `cols`-wide grid of subplots; only the first tile's traces
-    keep their legend entries so the legend doesn't repeat per cell."""
+    keep their legend entries so the legend doesn't repeat per cell.
+    eui_overlay: stix_imaging.eui_overlay's Sequence return dict - then
+    results_per_tile should be its "stix" and every cell gets the same EUI
+    background (contours forced)."""
     import math
 
     n = len(results_per_tile)
@@ -508,8 +561,13 @@ def stix_imaging_mosaic_figure(results_per_tile, mode="contour", cols=3, height_
     fig = make_subplots(rows=rows, cols=cols, subplot_titles=titles)
     for i, tile_results in enumerate(results_per_tile):
         row, col = i // cols + 1, i % cols + 1
-        for trace in _stix_image_traces(tile_results, mode, legend=(i == 0), levels=levels):
+        if eui_overlay is not None:
+            fig.add_trace(_eui_background_trace(eui_overlay), row=row, col=col)
+        cell_mode = "contour" if eui_overlay is not None else mode
+        for trace in _stix_image_traces(tile_results, cell_mode, legend=(i == 0), levels=levels):
             fig.add_trace(trace, row=row, col=col)
+    if eui_overlay is not None:
+        fig.update_layout(title=f"STIX on {eui_overlay['eui_label']}")
     fig.update_layout(height=height_per_row * rows, margin=dict(l=40, r=20, t=40, b=40))
     return fig
 
@@ -1226,6 +1284,7 @@ def quicklook_plot_plotly(
                 fig.add_trace(spec_fig.data[0], row=row, col=1, secondary_y=False)
                 _copy_yaxis(fig, spec_fig.layout.yaxis, row)
                 fig.data[-1].colorbar.update(**_colorbar_domain(fig, fig.data[-1]))
+                _add_attenuator_marks(fig, stix_counts, "spec", row=row, col=1)
                 if ptype == "overlay":
                     start_idx = len(fig.data)
                     for tr in stix_counts_traces(
@@ -1253,6 +1312,7 @@ def quicklook_plot_plotly(
                 ):
                     fig.add_trace(tr, row=row, col=1, secondary_y=False)
                 fig.update_yaxes(type="log" if stix_curves_ylogscale else "linear", row=row, col=1, secondary_y=False)
+                _add_attenuator_marks(fig, stix_counts, "curve", row=row, col=1)
                 legend_count += 1
                 _assign_row_legend(fig, fig.data[start_idx:], legend_count)
 

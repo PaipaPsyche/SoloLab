@@ -111,19 +111,27 @@ layout = dbc.Container(
                                     ],
                                     className="mb-2 g-1",
                                 ),
-                                dcc.Dropdown(
-                                    id="stix-search-product",
-                                    options=[
-                                        {"label": f"{label} ({key})", "value": key}
-                                        for key, label in stix_read.STIX_DOWNLOADABLE_PRODUCT_TYPES.items()
+                                html.Div(
+                                    [
+                                        # Toggle buttons (Bootstrap btn-check), any non-empty
+                                        # combination - see keep_one_stix_search_product.
+                                        dbc.Checklist(
+                                            id="stix-search-product",
+                                            options=[{"label": "Spec", "value": "xray-spec"}, {"label": "Pixel", "value": "xray-cpd"}],
+                                            value=["xray-spec"],
+                                            inline=True,
+                                            className="d-flex gap-1",
+                                            inputClassName="btn-check",
+                                            labelClassName="btn btn-outline-primary btn-sm",
+                                            labelCheckedClassName="active",
+                                        ),
+                                        dcc.Store(id="stix-search-product-last", data=["xray-spec"]),
+                                        dbc.Button(
+                                            "🔍", id="stix-search-btn", color="secondary", outline=True,
+                                            title="Search", size="sm", style={"width": "44px"},
+                                        ),
                                     ],
-                                    value="xray-spec",
-                                    clearable=False,
-                                    className="mb-2",
-                                ),
-                                dbc.Button(
-                                    "\U0001F50D", id="stix-search-btn", color="secondary", outline=True,
-                                    title="Search", style={"width": "44px"}, className="mb-2",
+                                    className="d-flex align-items-center gap-2 mb-2",
                                 ),
                                 dbc.Spinner(
                                     dcc.Dropdown(
@@ -290,7 +298,7 @@ def on_stix_upload(contents, filename, sid):
     State("stix-search-product", "value"),
     prevent_initial_call=True,
 )
-def stix_search(n_clicks, date_str, time_str, duration_label, product_type):
+def stix_search(n_clicks, date_str, time_str, duration_label, product_types):
     if not n_clicks:
         raise PreventUpdate
     if not date_str:
@@ -300,10 +308,13 @@ def stix_search(n_clicks, date_str, time_str, duration_label, product_type):
     except ValueError:
         return [], None, "Enter a valid start time as HH:MM.", "warning", True
     end = start + _STIX_SEARCH_DURATIONS.get(duration_label, timedelta(days=1))
+    results = []
     try:
-        results = stix_read.stix_query_science_files(
-            start.strftime("%Y-%m-%dT%H:%M:00"), end.strftime("%Y-%m-%dT%H:%M:00"), product_type=product_type
-        )
+        for product_type in product_types or ["xray-spec"]:
+            found = stix_read.stix_query_science_files(
+                start.strftime("%Y-%m-%dT%H:%M:00"), end.strftime("%Y-%m-%dT%H:%M:00"), product_type=product_type
+            )
+            results += [{**r, "_type": product_type} for r in found]
     except ImportError as exc:
         return [], None, str(exc), "danger", True
     except Exception as exc:  # noqa: BLE001
@@ -312,13 +323,47 @@ def stix_search(n_clicks, date_str, time_str, duration_label, product_type):
     if not results:
         return [], None, "No files found for this date range/product type.", "warning", True
 
-    type_label = "PIXEL" if product_type == "xray-cpd" else "SPEC"
     options = []
-    for r in results:
-        t0 = datetime.fromisoformat(r.get("observation_time_range", ["?", "?"])[0])
-        filename = r.get("url", "").rsplit("/", 1)[-1] or f"file_id={r.get('file_id')}"
-        options.append({"label": f"{t0:%Y-%m-%d}  {t0:%H:%M}    {type_label}   {filename}", "value": r.get("file_id")})
+    seen = {}
+    for r in sorted(results, key=lambda r: r["observation_time_range"][0]):
+        t0, t1 = (datetime.fromisoformat(t) for t in r["observation_time_range"])
+        type_label = "PIX" if r["_type"] == "xray-cpd" else "SPEC"
+        label = f"{type_label}  {_file_time_label(t0, t1, start.date())}"
+        # The Data Center often has several files for the same window (separate
+        # requests/uploads); number repeats so the entries stay distinguishable.
+        seen[label] = seen.get(label, 0) + 1
+        if seen[label] > 1:
+            label += f"  #{seen[label]}"
+        options.append({"label": label, "value": r.get("file_id")})
     return options, None, "", "success", False
+
+
+def _file_time_label(t0, t1, search_day):
+    """"YYYY-MM-DD HH:MM-HH:MM" on the file's day - the search day for a file
+    that started the day before, marked "(-1)" - with "(+1)" on an end time
+    past midnight (+n for longer files)."""
+    day = max(t0.date(), search_day)
+
+    def clock(t):
+        offset = (t.date() - day).days
+        return f"{t:%H:%M}" + (f" ({offset:+d})" if offset else "")
+
+    return f"{day:%Y-%m-%d}  {clock(t0)} - {clock(t1)}"
+
+
+@callback(
+    Output("stix-search-product", "value"),
+    Output("stix-search-product-last", "data"),
+    Input("stix-search-product", "value"),
+    State("stix-search-product-last", "data"),
+    prevent_initial_call=True,
+)
+def keep_one_stix_search_product(value, last):
+    """At least one of Spec/Pixel stays selected: un-ticking the last one
+    is undone."""
+    if not value:
+        return last, last
+    return dash.no_update, value
 
 
 @callback(
