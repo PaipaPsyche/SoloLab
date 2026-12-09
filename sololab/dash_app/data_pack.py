@@ -128,6 +128,7 @@ def apply_payload(sid, payload):
             "date": meta.get("date"),
             "particle": meta.get("particle"),
             "resample": meta.get("resample"),
+            "sensor": meta.get("sensor", "ept"),
         }
 
     return status

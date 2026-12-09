@@ -25,9 +25,11 @@ from dash.exceptions import PreventUpdate
 
 from sololab import rpw_read, stix_read
 from sololab.dash_app import plotting
-from sololab.dash_app.constants import EPD_CACHE_DIR, EPD_PARTICLE_OPTIONS, EPD_RESAMPLE_OPTIONS, rpw_key
+from sololab.dash_app.constants import (
+    EPD_CACHE_DIR, EPD_PARTICLE_OPTIONS, EPD_PLOT_TYPE_OPTIONS, EPD_RESAMPLE_OPTIONS, EPD_SENSOR_HELP, EPD_SENSOR_OPTIONS, EPD_VIEWING_OPTIONS, rpw_key,
+)
 from sololab.dash_app.session_store import session_store
-from sololab.dash_app.utils import epd_sources, format_dt_input, order_rows, register_sources_modal, rpw_source, stix_source, title_with_sources
+from sololab.dash_app.utils import epd_sources, format_dt_input, load_epd, order_rows, register_sources_modal, rpw_source, stix_source, title_with_sources
 
 logger = logging.getLogger(__name__)
 
@@ -132,13 +134,32 @@ def _controls():
                 html.H6("EPD", className="mt-3"),
                 dbc.Row(
                     [
+                        dbc.Col([html.Label("Sensor"), dbc.Select(id="ap-epd-sensor", options=EPD_SENSOR_OPTIONS, value="ept", size="sm", **keep)]),
+                        dbc.Col(
+                            [html.Label("Viewing"), dbc.Select(id="ap-epd-viewing", options=EPD_VIEWING_OPTIONS, value="sun", size="sm", **keep)],
+                            id="ap-epd-viewing-col",
+                        ),
+                    ],
+                    className="g-2",
+                ),
+                dbc.Row(
+                    [
                         dbc.Col([html.Label("Particle"), dbc.Select(id="ap-epd-particle", options=EPD_PARTICLE_OPTIONS, value="Electron", size="sm", **keep)]),
                         dbc.Col([html.Label("Resample"), dbc.Select(id="ap-epd-resample", options=EPD_RESAMPLE_OPTIONS, value=EPD_RESAMPLE_DEFAULT, size="sm", **keep)]),
                     ],
                     className="g-2",
                 ),
+                html.Label("Plot type", className="mt-1"),
+                dbc.Select(id="ap-epd-plot-type", options=EPD_PLOT_TYPE_OPTIONS, value="time profiles", size="sm", **keep),
                 html.Div(
-                    "EPT, sun viewing: 3 channels evenly spaced in the lower-energy half of the bins, 2 in the upper half.",
+                    dbc.Checkbox(id="ap-epd-inverse-speed", label="Inverse speed (c/v on the y axis)", value=False, **keep),
+                    id="ap-epd-inverse-speed-row",
+                    style={"display": "none"},
+                    className="mt-1",
+                ),
+                html.Div(
+                    "Time profiles: 3 channels evenly spaced in the lower-energy half of the bins, 2 in the upper half. "
+                    f"Spectrogram: every channel. {EPD_SENSOR_HELP}",
                     className="small text-muted mt-1",
                 ),
             ],
@@ -271,22 +292,23 @@ def _rpw_fetch(start, end, data_type):
 def epd_channels(n):
     """3 channels evenly spaced in the lower half of n bins, 2 in the upper half."""
     h = n // 2
-    return [int(h * (j + 0.5) / 3) for j in range(3)] + [h + int((n - h) * (j + 0.5) / 2) for j in range(2)]
+    # sorted set: HET has only 4 electron bins, where the picks would repeat
+    return sorted({int(h * (j + 0.5) / 3) for j in range(3)} | {h + int((n - h) * (j + 0.5) / 2) for j in range(2)})
 
 
-def _epd_fetch(start, end):
-    from solo_epd_loader import epd_load
+@callback(
+    Output("ap-epd-inverse-speed-row", "style"),
+    Output("ap-epd-viewing-col", "style"),
+    Input("ap-epd-plot-type", "value"),
+    Input("ap-epd-sensor", "value"),
+)
+def toggle_epd_controls(plot_type, sensor):
+    show = {"display": "block"}
+    hide = {"display": "none"}
+    return show if plot_type == "spectrogram" else hide, hide if sensor == "step" else show
 
-    df_p, df_e, energies = epd_load(
-        sensor="ept", level="l2", startdate=int(f"{start:%Y%m%d}"), enddate=int(f"{end:%Y%m%d}"),
-        viewing="sun", path=EPD_CACHE_DIR, autodownload=True,
-    )
-    if isinstance(df_e, list) or isinstance(df_p, list):
-        raise FileNotFoundError("no EPD data for this window (viewing='sun')")
-    return df_p, df_e, energies
 
-
-def _get_or_fetch(code, sid, status, start, end, particle="Electron"):
+def _get_or_fetch(code, sid, status, start, end, particle="Electron", sensor="ept", viewing="sun"):
     """Returns (data, status_entry_or_None). Reuses loaded session data when it
     already covers [start, end]; otherwise downloads and stores the result as
     the instrument's loaded data (status entry returned so the caller can
@@ -319,17 +341,19 @@ def _get_or_fetch(code, sid, status, start, end, particle="Electron"):
     # epd
     final_key = "epd_electrons_final" if particle == "Electron" else "epd_protons_final"
     meta = session_store.get(sid, "epd_meta") or {}
-    cur = session_store.get(sid, final_key) if status.get("epd", {}).get("loaded") and meta.get("particle") == particle else None
+    same = (meta.get("particle"), meta.get("sensor", "ept"), meta.get("viewing", "sun")) == (particle, sensor, viewing)
+    cur = session_store.get(sid, final_key) if status.get("epd", {}).get("loaded") and same else None
     if cur is not None and _covers(cur.index, start, end):
         return (cur, session_store.get(sid, "epd_energies")), None
-    df_p, df_e, energies = _epd_fetch(start, end)
-    session_store.set(sid, "sources_epd", epd_sources(start, end))
+    df_p, df_e, energies = load_epd(sensor, viewing, start, end - timedelta(microseconds=1), EPD_CACHE_DIR)
+    session_store.set(sid, "sources_epd", epd_sources(start, end - timedelta(microseconds=1), viewing, sensor))
     df = df_e if particle == "Electron" else df_p
     for name, val in (("epd_protons_df", df_p), ("epd_electrons_df", df_e), ("epd_energies", energies), (final_key, df)):
         session_store.set(sid, name, val)
     day = f"{start:%Y-%m-%d}"
-    session_store.set(sid, "epd_meta", {"date": day, "particle": particle, "resample": EPD_RESAMPLE_DEFAULT, "bkg_enabled": False, "bkg_poll_function": "mean"})
-    return (df, energies), {"loaded": True, "date": day, "particle": particle, "resample": EPD_RESAMPLE_DEFAULT, "bkg_enabled": False}
+    info = {"sensor": sensor, "viewing": viewing}
+    session_store.set(sid, "epd_meta", {"date": day, "particle": particle, "resample": EPD_RESAMPLE_DEFAULT, "bkg_enabled": False, "bkg_poll_function": "mean", **info})
+    return (df, energies), {"loaded": True, "date": day, "particle": particle, "resample": EPD_RESAMPLE_DEFAULT, "bkg_enabled": False, **info}
 
 
 def auto_bkg(times, values, window=AUTO_BKG_WINDOW):
@@ -439,12 +463,17 @@ def _gap_note(code, data, start, end):
     State("ap-rpw-invert", "value"),
     State("ap-epd-particle", "value"),
     State("ap-epd-resample", "value"),
+    State("ap-epd-sensor", "value"),
+    State("ap-epd-viewing", "value"),
+    State("ap-epd-plot-type", "value"),
+    State("ap-epd-inverse-speed", "value"),
     State("ap-auto-bkg", "value"),
     State("session-id", "data"),
     State("instrument-status-store", "data"),
     prevent_initial_call=True,
 )
-def auto_plot(n_clicks, date_str, time_str, window, selected, order, stix_ranges, stix_smooth, tnr_extend, rpw_invert, epd_particle, epd_resample, use_auto_bkg, sid, status):
+def auto_plot(n_clicks, date_str, time_str, window, selected, order, stix_ranges, stix_smooth, tnr_extend, rpw_invert, epd_particle, epd_resample,
+              epd_sensor, epd_viewing, epd_plot_type, epd_inverse_speed, use_auto_bkg, sid, status):
     if not n_clicks:
         raise PreventUpdate
     nu = dash.no_update
@@ -470,7 +499,7 @@ def auto_plot(n_clicks, date_str, time_str, window, selected, order, stix_ranges
     data, notes, errors = {}, [], []
     for code in selected:
         try:
-            d, entry = _get_or_fetch(code, sid, status, start, end, epd_particle or "Electron")
+            d, entry = _get_or_fetch(code, sid, status, start, end, epd_particle or "Electron", epd_sensor or "ept", epd_viewing or "sun")
         except Exception as exc:  # noqa: BLE001 - one instrument failing shouldn't block the others
             logger.exception("Auto plot fetch failed for %s", code)
             errors.append(f"{LABELS[code]}: {exc}")
@@ -532,6 +561,9 @@ def auto_plot(n_clicks, date_str, time_str, window, selected, order, stix_ranges
             epd_particle=epd_particle,
             epd_resample=epd_resample or EPD_RESAMPLE_DEFAULT,
             epd_zero_as_gap=True,
+            epd_mode="spec" if epd_plot_type == "spectrogram" else "curve",
+            epd_inverse_speed=bool(epd_inverse_speed),
+            epd_sensor=epd_sensor or "ept",
             fontsize=11,
             linewidth=1.5,
             height_per_panel=200,
@@ -578,6 +610,10 @@ def plot_auto_bkg(n_clicks_list, sid):
 
 if __name__ == "__main__":
     assert epd_channels(34) == [2, 8, 14, 21, 29]
+    assert epd_channels(4) == [0, 1, 2, 3]
+    # 1 MeV electron: gamma = 2.957, c/v = 1.063 (classical sqrt(m/2E) would give 0.51); 1 MeV proton: c/v = 21.7
+    assert np.allclose(plotting.epd_inverse_speed([1.0, 1.0], "Electron"), 1.0630, atol=1e-3)
+    assert np.isclose(plotting.epd_inverse_speed(1.0, "Ion"), 21.68, atol=0.01)
     assert move_in_order(["epd", "tnr", "hfr", "stix"], ["epd", "hfr", "stix"], "hfr", "up") == ["hfr", "tnr", "epd", "stix"]
     a = {"time": np.array(["2024-01-01T00:00", "2024-01-01T00:01"], dtype="datetime64[us]"), "frequency": np.array([2.0, 1.0]), "v": np.array([[1, 2], [3, 4]])}
     b = {"time": np.array(["2024-01-01T00:01", "2024-01-01T00:02"], dtype="datetime64[us]"), "frequency": np.array([1.0, 2.0, 3.0]), "v": np.array([[5, 6], [7, 8], [0, 0]])}

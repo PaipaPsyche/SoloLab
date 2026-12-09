@@ -849,6 +849,7 @@ def epd_flux_figure(
     resample=None,
     height=420,
     zero_as_gap=False,
+    sensor="ept",
 ):
     """Port of plot_ept_data, now with real resampling: `resample` (e.g.
     "1min", "30sec") bins the flux series via pandas `.resample(freq).mean()`
@@ -867,6 +868,10 @@ def epd_flux_figure(
         df = df.loc[mask]
 
     freq = _epd_resample_freq(resample)
+    # channel picks made for another sensor (e.g. EPT's [2, 6, 14, 18, 26] on
+    # HET's 4 electron bins) may not exist - drop them, or plot all if none do
+    n_channels = len(energies_ept[f"{particle}_Bins_Low_Energy"])
+    channels = [c for c in channels if c < n_channels] or list(range(n_channels))
 
     traces = []
     for channel in channels:
@@ -894,7 +899,7 @@ def epd_flux_figure(
 
     fig = go.Figure(traces)
     fig.update_yaxes(
-        title=f"EPD - EPT {particle} flux<br>[(cm^2 sr s MeV)^-1]",
+        title=f"EPD - {sensor.upper()} {particle} flux<br>[(cm^2 sr s MeV)^-1]",
         type="log",
     )
     fig.update_layout(
@@ -905,42 +910,81 @@ def epd_flux_figure(
     return fig
 
 
-def epd_spectrogram_figure(epd_df, energies_ept, particle="Electron", channels=None, date_range=None, resample=None, logscale=True, height=420):
+# Rest energies m c^2 [MeV] for the inverse-speed axis. "Ion" channels of
+# EPT/HET/STEP are proton-calibrated, so they are converted as protons.
+EPD_REST_ENERGY_MEV = {"Electron": 0.51099895, "Ion": 938.27208816}
+
+
+def epd_inverse_speed(kinetic_mev, particle):
+    """c/v = 1/beta from kinetic energy, relativistically: gamma = 1 + E_k/(m c^2),
+    beta = sqrt(1 - 1/gamma^2). The classical v = sqrt(2E/m) is badly off for
+    EPD electrons (beta ~0.3-1)."""
+    gamma = 1 + np.asarray(kinetic_mev, dtype=float) / EPD_REST_ENERGY_MEV[particle]
+    return 1 / np.sqrt(1 - 1 / gamma**2)
+
+
+def _epd_channel_edges(low, width):
+    """n+1 heatmap cell bounds: the outer edges of the first/last channel and,
+    between neighbours, the midpoint of one channel's top and the next one's
+    bottom - the shared edge for contiguous bins (HET), the overlap centre for
+    EPT's overlapping ones."""
+    high = low + width
+    return np.concatenate([[low[0]], (high[:-1] + low[1:]) / 2, [high[-1]]])
+
+
+def epd_spectrogram_figure(
+    epd_df, energies_ept, particle="Electron", channels=None, date_range=None, resample=None, logscale=True, height=420,
+    inverse_speed=False, sensor="ept",
+):
     """EPD flux spectrogram - same idea as rpw_psd_figure/stix_spectrogram_figure:
     a time x energy-channel heatmap colored by flux, instead of one line per
-    channel. Y-axis uses each channel's bin-center energy (low + width/2)."""
+    channel. Cells span each channel's energy bin (see _epd_channel_edges).
+
+    inverse_speed: y = c/v (1/beta) of the bin edges instead of energy,
+    following the velocity-dispersion-analysis convention used for EPD
+    electrons and ions (e.g. the CoSEE-Cat electron catalogue, arXiv:2509.03250,
+    and EPD VDA figures in A&A 2025, aa52511-24 Fig. 10): time on x, linear c/v
+    on y - first arrivals then lie on the straight line t = t0 + (L/c)(c/v) -
+    and each channel normalised to its own maximum so the dispersion ridge is
+    visible across channels whose fluxes differ by decades."""
     df = epd_df
     if date_range is not None:
         start, end = date_range
         df = df.loc[(df.index > start) & (df.index <= end)]
 
-    if channels is None:
-        channels = list(range(len(energies_ept[f"{particle}_Bins_Low_Energy"])))
+    n_channels = len(energies_ept[f"{particle}_Bins_Low_Energy"])
+    channels = [c for c in (channels if channels is not None else range(n_channels)) if c < n_channels] or list(range(n_channels))
     flux = df[f"{particle}_Flux"][[f"{particle}_Flux_{c}" for c in channels]]
 
     freq = _epd_resample_freq(resample)
     if freq:
         flux = flux.resample(freq).mean()
 
-    low = np.asarray(energies_ept[f"{particle}_Bins_Low_Energy"])[channels]
-    width = np.asarray(energies_ept[f"{particle}_Bins_Width"])[channels]
-    energy = low + width / 2
+    low = np.asarray(energies_ept[f"{particle}_Bins_Low_Energy"], dtype=float)[channels]
+    width = np.asarray(energies_ept[f"{particle}_Bins_Width"], dtype=float)[channels]
+    edges = _epd_channel_edges(low, width)
 
-    z = flux.values.T  # (n_channels, n_time)
+    z = flux.values.T.astype(float)  # (n_channels, n_time)
+    cbar = "Flux [(cm^2 sr s MeV)^-1]"
+    if inverse_speed:
+        with np.errstate(divide="ignore", invalid="ignore"):
+            peak = np.nanmax(np.where(np.isfinite(z), z, -np.inf), axis=1, keepdims=True)
+            z = np.where(peak > 0, z / peak, np.nan)
+        cbar = "Flux /<br>channel max"
+        # c/v falls with energy: flip so y (and the rows) increase upward
+        y, z = epd_inverse_speed(edges, particle)[::-1], z[::-1]
+    else:
+        y = edges
     if logscale:
         with np.errstate(divide="ignore", invalid="ignore"):
             z = np.where(z > 0, np.log10(z), np.nan)
+        cbar = f"Log10 {cbar.split(' [')[0]}"
 
-    fig = go.Figure(
-        go.Heatmap(
-            x=flux.index,
-            y=energy,
-            z=z,
-            colorscale="Jet",
-            colorbar=dict(title="Log10 Flux" if logscale else "Flux [(cm^2 sr s MeV)^-1]"),
-        )
-    )
-    fig.update_yaxes(title=f"{particle} Energy<br>[MeV]", type="log")
+    fig = go.Figure(go.Heatmap(x=flux.index, y=y, z=z, colorscale="Jet", colorbar=dict(title=cbar)))
+    if inverse_speed:
+        fig.update_yaxes(title=f"EPD - {sensor.upper()} {particle}<br>c/v", type="linear")
+    else:
+        fig.update_yaxes(title=f"EPD - {sensor.upper()} {particle}<br>Energy [MeV]", type="log")
     fig.update_layout(height=height, margin=dict(l=70, r=20, t=30, b=40))
     return fig
 
@@ -1048,7 +1092,7 @@ def resolve_common_time_range(time_arrays, date_range=None, exact=False):
     return start, end, label
 
 
-def resolve_combined_panels(display, rpw_mode, stix_mode, hfr_frequencies, tnr_frequencies):
+def resolve_combined_panels(display, rpw_mode, stix_mode, hfr_frequencies, tnr_frequencies, epd_mode="curve"):
     """Port of the plots_todo loop in quicklook_plot (quicklooks.py
     ~889-906) - one panel id per row of the combined figure, in the order
     instruments were selected.
@@ -1074,7 +1118,7 @@ def resolve_combined_panels(display, rpw_mode, stix_mode, hfr_frequencies, tnr_f
             elif stix_mode == "curve":
                 plots_todo.append("stix_curve_0")
         if disp == "epd":
-            plots_todo.append("epd_curve_0")
+            plots_todo.append("epd_spec_0" if epd_mode == "spec" else "epd_curve_0")
     return plots_todo
 
 
@@ -1158,6 +1202,9 @@ def quicklook_plot_plotly(
     epd_round_label=True,
     epd_resample=None,
     epd_zero_as_gap=False,
+    epd_mode="curve",
+    epd_inverse_speed=False,
+    epd_sensor="ept",
     fontsize=13,
     linewidth=2,
     height_per_panel=140,
@@ -1203,7 +1250,7 @@ def quicklook_plot_plotly(
         )
     d_range = (start, end)
 
-    plots_todo = resolve_combined_panels(display, rpw_mode, stix_mode, hfr_frequencies, tnr_frequencies)
+    plots_todo = resolve_combined_panels(display, rpw_mode, stix_mode, hfr_frequencies, tnr_frequencies, epd_mode)
     if not plots_todo:
         raise ValueError("Nothing to plot for the current display/mode selection.")
     n_plots = len(plots_todo)
@@ -1316,6 +1363,15 @@ def quicklook_plot_plotly(
                 legend_count += 1
                 _assign_row_legend(fig, fig.data[start_idx:], legend_count)
 
+        elif origin == "epd" and ptype == "spec":
+            # all channels: a spectrogram of the 5 line-plot picks is mostly gaps
+            spec_fig = epd_spectrogram_figure(
+                epd_data, epd_energies, particle=epd_particle, date_range=d_range, resample=epd_resample,
+                inverse_speed=epd_inverse_speed, sensor=epd_sensor,
+            )
+            fig.add_trace(spec_fig.data[0], row=row, col=1, secondary_y=False)
+            _copy_yaxis(fig, spec_fig.layout.yaxis, row)
+            fig.data[-1].colorbar.update(**_colorbar_domain(fig, fig.data[-1]))
         elif origin == "epd":
             epd_fig = epd_flux_figure(
                 epd_data,
@@ -1326,6 +1382,7 @@ def quicklook_plot_plotly(
                 round_epd_label=epd_round_label,
                 resample=epd_resample,
                 zero_as_gap=epd_zero_as_gap,
+                sensor=epd_sensor,
             )
             start_idx = len(fig.data)
             for tr in epd_fig.data:

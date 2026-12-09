@@ -200,6 +200,12 @@ def _epd_tab():
                     clearable=False,
                     className="mb-2",
                 ),
+                html.Div(
+                    dbc.Checkbox(id="epd-prefs-inverse-speed", label="Inverse speed (c/v on the y axis)", value=False),
+                    id="epd-inverse-speed-row",
+                    style={"display": "none"},
+                    className="mb-2",
+                ),
                 dbc.Checkbox(id="epd-prefs-logy", label="Log Y", value=False, className="mb-2"),
                 dbc.Button(
                     "Select Energy Channels", id="epd-select-channels-btn", color="secondary", outline=True, disabled=True, className="mb-2"
@@ -395,13 +401,19 @@ def sync_rpw_prefs(plot_type, logy_f, logy_i, logy_fo, logy_io, logz, invert_y, 
     Output("plot-prefs-store", "data", allow_duplicate=True),
     Input("epd-plot-type", "value"),
     Input("epd-prefs-logy", "value"),
+    Input("epd-prefs-inverse-speed", "value"),
     State("plot-prefs-store", "data"),
     prevent_initial_call=True,
 )
-def sync_epd_prefs(plot_type, logy, prefs):
+def sync_epd_prefs(plot_type, logy, inverse_speed, prefs):
     prefs = dict(prefs or {})
-    prefs["epd"] = {**prefs.get("epd", {}), "type": plot_type, "logy": bool(logy)}
+    prefs["epd"] = {**prefs.get("epd", {}), "type": plot_type, "logy": bool(logy), "inverse_speed": bool(inverse_speed)}
     return prefs
+
+
+@callback(Output("epd-inverse-speed-row", "style"), Input("epd-plot-type", "value"))
+def toggle_epd_inverse_speed(plot_type):
+    return _visibility(plot_type, _SPEC)[0]
 
 
 # --- editable-list modals: open (populate) / done (persist) --------------------------
@@ -684,14 +696,17 @@ def epd_prefs_preview(n_clicks, prefs, sid):
 
         day = datetime.strptime(meta["date"], "%Y-%m-%d")
         date_range = (day.replace(hour=0, minute=0, second=0), day.replace(hour=23, minute=59, second=59))
-        plot_type = (prefs or {}).get("epd", {}).get("type", "time profiles")
-        if plot_type == "spectrogram":
+        epd_p = (prefs or {}).get("epd", {})
+        sensor = meta.get("sensor", "ept")
+        if epd_p.get("type", "time profiles") == "spectrogram":
             fig = plotting.epd_spectrogram_figure(
-                epd_data, energies, particle=particle, channels=channels, date_range=date_range, resample=meta.get("resample")
+                epd_data, energies, particle=particle, channels=channels, date_range=date_range, resample=meta.get("resample"),
+                inverse_speed=epd_p.get("inverse_speed", False), sensor=sensor,
             )
         else:
             fig = plotting.epd_flux_figure(
-                epd_data, energies, particle=particle, channels=channels, date_range=date_range, resample=meta.get("resample")
+                epd_data, energies, particle=particle, channels=channels, date_range=date_range, resample=meta.get("resample"),
+                sensor=sensor,
             )
         return fig, "", "success", False
     except Exception as exc:  # noqa: BLE001

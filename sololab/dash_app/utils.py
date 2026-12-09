@@ -102,7 +102,7 @@ def status_badge_content(key, info):
     if not info or not info.get("loaded"):
         return label, "danger", "No data loaded"
     if key == "epd":
-        tooltip = f"Loaded | {info.get('date')} | {info.get('particle')} | {info.get('resample')}"
+        tooltip = f"Loaded | {info.get('date')} | {(info.get('sensor') or 'ept').upper()} | {info.get('particle')} | {info.get('resample')}"
     else:
         tooltip = f"Loaded | {info.get('min_time')} to {info.get('max_time')}"
     return label, "success", tooltip
@@ -241,12 +241,99 @@ def rpw_source(filename):
     }
 
 
-def epd_sources(first_day, last_day, viewing="sun"):
-    days = pd.date_range(pd.Timestamp(first_day).normalize(), pd.Timestamp(last_day).normalize(), freq="D")
+EPD_CDAWEB_L2_URL = "https://cdaweb.gsfc.nasa.gov/pub/data/solar-orbiter/epd/science/l2"
+
+
+def _epd_days(first_day, last_day):
+    return pd.date_range(pd.Timestamp(first_day).normalize(), pd.Timestamp(last_day).normalize(), freq="D")
+
+
+def _epd_product(sensor, viewing, day):
+    """SOAR product name, e.g. "het-sun-rates"; STEP switched to "main" after 2021-10-22."""
+    if sensor == "step":
+        return "step-main" if day > pd.Timestamp("2021-10-22") else "step-rates"
+    return f"{sensor}-{viewing}-rates"
+
+
+def epd_sources(first_day, last_day, viewing="sun", sensor="ept"):
     return [
-        {"label": f"EPD-EPT L2 ({viewing}), {d:%Y-%m-%d}", "url": f"{SOAR_DOWNLOAD_URL}solo_L2_epd-ept-{viewing}-rates_{d:%Y%m%d}"}
-        for d in days
+        {
+            "label": f"EPD-{sensor.upper()} L2{'' if sensor == 'step' else f' ({viewing})'}, {d:%Y-%m-%d}",
+            "url": f"{SOAR_DOWNLOAD_URL}solo_L2_epd-{_epd_product(sensor, viewing, d)}_{d:%Y%m%d}",
+        }
+        for d in _epd_days(first_day, last_day)
     ]
+
+
+def _epd_cdaweb_fill_cache(sensor, viewing, days, cache_dir):
+    """Fallback when SOAR is unreachable: CDAWeb mirrors the same EPD L2 CDFs
+    (lower-case names); save them under SOAR's names so epd_load finds them."""
+    import glob
+    import urllib.request
+
+    folder = os.path.join(cache_dir, "l2", "epd", sensor)
+    os.makedirs(folder, exist_ok=True)
+    for day in days:
+        prod = _epd_product(sensor, viewing, day)
+        if glob.glob(os.path.join(folder, f"solo_L2_epd-{prod}_{day:%Y%m%d}_V*.cdf")):
+            continue
+        url = f"{EPD_CDAWEB_L2_URL}/{sensor}/{prod.split('-', 1)[1]}/{day:%Y}/"
+        with urllib.request.urlopen(url, timeout=60) as resp:
+            names = sorted(set(re.findall(rf"solo_l2_epd-{prod}_{day:%Y%m%d}_v\d+\.cdf", resp.read().decode())))
+        if not names:
+            continue
+        dest = os.path.join(folder, re.sub(r"_v(\d+)\.cdf$", r"_V\1.cdf", names[-1].replace("solo_l2", "solo_L2")))
+        with urllib.request.urlopen(url + names[-1], timeout=600) as resp, open(dest + ".part", "wb") as f:
+            shutil.copyfileobj(resp, f)
+        os.replace(dest + ".part", dest)
+
+
+def load_epd(sensor, viewing, first_day, last_day, cache_dir):
+    """solo_epd_loader for any supported sensor -> (df_ions, df_electrons, energies),
+    always in EPT's shape: ("Ion_Flux", "Ion_Flux_<i>") / ("Electron_Flux", ...)
+    columns and Ion_/Electron_Bins_* energies. HET's protons ("H_*") and STEP's
+    Magnet (ions) / calc_electrons (electrons) averages are renamed onto those,
+    so every plotting/background function stays sensor-agnostic."""
+    from solo_epd_loader import calc_electrons, epd_load
+
+    days = _epd_days(first_day, last_day)
+    kw = dict(sensor=sensor, level="l2", startdate=int(f"{days[0]:%Y%m%d}"), enddate=int(f"{days[-1]:%Y%m%d}"), path=cache_dir)
+    if sensor == "step":
+        kw["only_averages"] = True
+    else:
+        kw["viewing"] = viewing
+    try:
+        out = epd_load(autodownload=True, **kw)
+    except OSError:  # SOAR unreachable (URLError / connection reset are OSErrors)
+        _epd_cdaweb_fill_cache(sensor, viewing, days, cache_dir)
+        out = epd_load(autodownload=False, **kw)
+
+    where = f"{days[0]:%Y-%m-%d}" + (f" to {days[-1]:%Y-%m-%d}" if len(days) > 1 else "")
+    if sensor == "step":
+        df, meta = out
+        if len(df) == 0:
+            raise FileNotFoundError(f"No EPD-STEP data for {where}.")
+        df = calc_electrons(df, meta, only_averages=True)
+
+        def block(src, dst, n):
+            cols = df[[f"{src}_Flux_{i}" for i in range(n)]]
+            return pd.concat({f"{dst}_Flux": cols.set_axis([f"{dst}_Flux_{i}" for i in range(n)], axis=1)}, axis=1)
+
+        energies = {f"Ion_{k}": meta[k] for k in ("Bins_Text", "Bins_Low_Energy", "Bins_Width")}
+        energies.update({k: meta[k] for k in ("Electron_Bins_Text", "Electron_Bins_Low_Energy", "Electron_Bins_Width")})
+        return (
+            block("Magnet_Avg", "Ion", len(meta["Bins_Low_Energy"])),
+            block("Electron_Avg", "Electron", len(meta["Electron_Bins_Low_Energy"])),
+            energies,
+        )
+    df_p, df_e, energies = out
+    # epd_load returns ([], [], []) instead of raising when no file exists
+    if isinstance(df_p, list) or isinstance(df_e, list):
+        raise FileNotFoundError(f"No EPD-{sensor.upper()} data for {where} (viewing='{viewing}').")
+    if sensor == "het":
+        df_p = df_p.rename(columns=lambda c: re.sub(r"^H_", "Ion_", c))
+        energies = {re.sub(r"^H_", "Ion_", k): v for k, v in energies.items()}
+    return df_p, df_e, energies
 
 
 def title_with_sources(title, prefix):

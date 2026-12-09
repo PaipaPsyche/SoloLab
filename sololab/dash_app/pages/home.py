@@ -54,7 +54,7 @@ layout = dbc.Container(
                     _instrument_card(
                         "EPD",
                         "Energetic Particles Detector - measures in-situ fluxes of energetic "
-                        "electrons, protons and ions (via its EPT sensor) across a range of "
+                        "electrons, protons and ions (via its EPT, HET and STEP sensors) across a range of "
                         "energies, tracing particle acceleration and transport from the Sun.",
                     ),
                     md=4,
