@@ -949,12 +949,26 @@ def epd_spectrogram_figure(
     on y - first arrivals then lie on the straight line t = t0 + (L/c)(c/v) -
     and each channel normalised to its own maximum so the dispersion ridge is
     visible across channels whose fluxes differ by decades."""
+    channels = list(range(len(energies_ept[f"{particle}_Bins_Low_Energy"])))
+    x, y, z, cbar = _epd_spec_grid(epd_df, energies_ept, particle, channels, date_range, resample, logscale, inverse_speed)
+    fig = go.Figure(go.Heatmap(x=x, y=y, z=z, colorscale="Jet", colorbar=dict(title=cbar)))
+    if inverse_speed:
+        _epd_cv_axes(fig, f"EPD - {sensor.upper()} {particle}<br>c/v", particle, [min(y), max(y)], x[0])
+    else:
+        fig.update_yaxes(title=f"EPD - {sensor.upper()} {particle}<br>Energy [MeV]", type="log")
+    fig.update_layout(height=height, margin=dict(l=70, r=20, t=30, b=40))
+    return fig
+
+
+def _epd_spec_grid(epd_df, energies_ept, particle, channels, date_range, resample, logscale, inverse_speed):
+    """(x, y, z, colorbar title) of one sensor's spectrogram heatmap over the
+    given channels - shared by epd_spectrogram_figure and
+    epd_combined_spectrogram_figure."""
     df = epd_df
     if date_range is not None:
         start, end = date_range
         df = df.loc[(df.index > start) & (df.index <= end)]
 
-    channels = list(range(len(energies_ept[f"{particle}_Bins_Low_Energy"])))
     flux = df[f"{particle}_Flux"][[f"{particle}_Flux_{c}" for c in channels]]
 
     freq = _epd_resample_freq(resample)
@@ -980,12 +994,109 @@ def epd_spectrogram_figure(
         with np.errstate(divide="ignore", invalid="ignore"):
             z = np.where(z > 0, np.log10(z), np.nan)
         cbar = f"Log10 {cbar.split(' [')[0]}"
+    return flux.index, y, z, cbar
 
-    fig = go.Figure(go.Heatmap(x=flux.index, y=y, z=z, colorscale="Jet", colorbar=dict(title=cbar)))
+
+# Which sensor keeps an energy range two sensors share, by overlap choice
+# (first wins). "both" keeps every channel and draws in this order too, so
+# the first sensor ends up on top.
+EPD_OVERLAP_PRIORITY = {"step": ("step", "ept", "het"), "ept": ("ept", "step", "het"), "both": ("step", "ept", "het")}
+
+
+def epd_overlap_channels(bins, overlap="step"):
+    """{sensor: (low, width) arrays, MeV} -> {sensor: kept channel indices}.
+    Going through the sensors in EPD_OVERLAP_PRIORITY order, a channel is
+    dropped when its (geometric) centre falls inside an energy range a
+    higher-priority sensor already covers with the channels it kept."""
+    taken, kept = [], {}
+    for s in [s for s in EPD_OVERLAP_PRIORITY[overlap] if s in bins]:
+        low, width = (np.asarray(a, dtype=float) for a in bins[s])
+        centre = np.sqrt(low * (low + width))
+        keep = [c for c in range(len(low)) if overlap == "both" or not any(a <= centre[c] <= b for a, b in taken)]
+        if keep:
+            taken.append((low[keep].min(), (low + width)[keep].max()))
+        kept[s] = keep
+    return kept
+
+
+def epd_kev_ticks(particle, cv_range, min_gap=0.05):
+    """tickvals (c/v) and ticktext (keV) for the energy twin axis of a c/v
+    spectrogram: 1-2-5 steps per decade inside cv_range, skipping any that
+    would sit closer than min_gap (fraction of the range) to the previous
+    one - c/v crowds towards 1 at high energy."""
+    kev = np.array([m * 10.0**k for k in range(-1, 6) for m in (1, 2, 5)])
+    cv = epd_inverse_speed(kev / 1000, particle)
+    lo, hi = cv_range
+    vals, text = [], []
+    for c, e in zip(cv, kev):
+        if lo <= c <= hi and (not vals or vals[-1] - c >= min_gap * (hi - lo)):
+            vals.append(float(c))
+            text.append(f"{e:g}")
+    return vals, text
+
+
+def _epd_cv_axes(fig, title, particle, cv_range, x0):
+    """Linear c/v y-axis plus a right-hand twin axis (yaxis2) labelling the
+    same heights in keV and locked to it on zoom; the colour bar moves right
+    to make room for it."""
+    tickvals, ticktext = epd_kev_ticks(particle, cv_range)
+    fig.update_yaxes(title=title, type="linear", range=cv_range)
+    fig.update_layout(yaxis2=dict(
+        overlaying="y", side="right", matches="y", tickvals=tickvals, ticktext=ticktext,
+        title="Energy [keV]", showgrid=False,
+    ))
+    fig.update_traces(colorbar=dict(x=1.0, xanchor="left", xpad=80), selector=dict(type="heatmap"))
+    # Plotly hides an axis with no data: an invisible point puts yaxis2 on screen
+    fig.add_trace(go.Scatter(x=[x0, x0], y=cv_range, yaxis="y2", mode="markers", marker=dict(opacity=0),
+                             hoverinfo="skip", showlegend=False))
+
+
+def epd_combined_spectrogram_figure(
+    sensors, particle="Electron", date_range=None, resample=None, logscale=True, height=420,
+    inverse_speed=False, overlap="step",
+):
+    """Several EPD sensors (STEP/EPT/HET) as one spectrogram panel: one
+    heatmap per sensor on a shared energy (or c/v) axis and colour scale.
+    sensors: {sensor: (df, energies)} in EPT's shape (see utils.load_epd).
+    overlap: who keeps a shared energy range - see epd_overlap_channels.
+    Channels with no data in the window (e.g. STEP electrons calc_electrons
+    masked out) don't claim their range, so the other sensor fills it.
+    In c/v mode the right-hand twin axis (yaxis2) labels the same heights
+    in keV. A single sensor is plotted exactly as epd_spectrogram_figure."""
+    if len(sensors) == 1:
+        (s, (df, en)), = sensors.items()
+        return epd_spectrogram_figure(df, en, particle, date_range, resample, logscale, height, inverse_speed, s)
+
+    valid, bins = {}, {}
+    for s, (df, en) in sensors.items():
+        flux = df[f"{particle}_Flux"]
+        if date_range is not None:
+            flux = flux.loc[(flux.index > date_range[0]) & (flux.index <= date_range[1])]
+        valid[s] = np.flatnonzero((flux.to_numpy() > 0).any(axis=0)).tolist()
+        bins[s] = tuple(np.asarray(en[f"{particle}_Bins_{k}"], dtype=float)[valid[s]] for k in ("Low_Energy", "Width"))
+    kept = {s: [valid[s][i] for i in idx] for s, idx in epd_overlap_channels(bins, overlap).items()}
+    grids = []
+    for s in reversed(list(kept)):  # lowest priority first, so the preferred sensor is drawn on top
+        if kept[s]:
+            df, en = sensors[s]
+            grids.append((s, _epd_spec_grid(df, en, particle, kept[s], date_range, resample, logscale, inverse_speed)))
+    if not grids:
+        raise ValueError(f"No EPD {particle} data from {', '.join(s.upper() for s in sensors)} in this time window.")
+    finite = np.concatenate([g[2][np.isfinite(g[2])] for _, g in grids])
+    zmin, zmax = (finite.min(), finite.max()) if finite.size else (None, None)
+
+    fig = go.Figure()
+    for i, (s, (x, y, z, cbar)) in enumerate(grids):
+        fig.add_trace(go.Heatmap(
+            x=x, y=y, z=z, colorscale="Jet", zmin=zmin, zmax=zmax, name=s.upper(),
+            showscale=i == len(grids) - 1, colorbar=dict(title=cbar),
+        ))
+    names = "+".join(s.upper() for s in EPD_OVERLAP_PRIORITY["both"] if s in sensors)
     if inverse_speed:
-        fig.update_yaxes(title=f"EPD - {sensor.upper()} {particle}<br>c/v", type="linear")
+        ys = np.concatenate([np.asarray(g[1], dtype=float) for _, g in grids])
+        _epd_cv_axes(fig, f"EPD - {names} {particle}<br>c/v", particle, [ys.min(), ys.max()], grids[-1][1][0][0])
     else:
-        fig.update_yaxes(title=f"EPD - {sensor.upper()} {particle}<br>Energy [MeV]", type="log")
+        fig.update_yaxes(title=f"EPD - {names} {particle}<br>Energy [MeV]", type="log")
     fig.update_layout(height=height, margin=dict(l=70, r=20, t=30, b=40))
     return fig
 
@@ -1206,6 +1317,8 @@ def quicklook_plot_plotly(
     epd_mode="curve",
     epd_inverse_speed=False,
     epd_sensor="ept",
+    epd_sensors=None,
+    epd_overlap="step",
     fontsize=13,
     linewidth=2,
     height_per_panel=140,
@@ -1215,7 +1328,15 @@ def quicklook_plot_plotly(
     x-shared subplots (one row per panel in resolve_combined_panels),
     mixing go.Heatmap (spectrograms) and go.Scatter (curves) traces,
     matching the original's per-panel dispatch (hfr/tnr spec|overlay|curve,
-    stix spec|overlay|curve, epd curve)."""
+    stix spec|overlay|curve, epd curve).
+
+    epd_sensors: {sensor: (df, energies)} - with 2+ sensors the EPD
+    spectrogram panel combines them (epd_combined_spectrogram_figure,
+    epd_overlap); time profiles still show one sensor, the first in
+    EPD_OVERLAP_PRIORITY order, when epd_data isn't given."""
+    if epd_sensors and epd_data is None:
+        epd_sensor = next(s for s in EPD_OVERLAP_PRIORITY["both"] if s in epd_sensors)
+        epd_data, epd_energies = epd_sensors[epd_sensor]
     missing = []
     if "hfr" in display and hfr_psd is None:
         missing.append("RPW-HFR")
@@ -1238,7 +1359,9 @@ def quicklook_plot_plotly(
     if "stix" in display:
         time_arrays["stix"] = stix_counts["time"]
     if "epd" in display:
-        time_arrays["epd"] = epd_data.index.to_numpy()
+        time_arrays["epd"] = (
+            np.concatenate([d.index.to_numpy() for d, _ in epd_sensors.values()]) if epd_sensors else epd_data.index.to_numpy()
+        )
     start, end, label_obstime = resolve_common_time_range(time_arrays, date_range, exact=exact_date_range)
     if start >= end:
         # the selected instruments' time ranges don't overlap (or the
@@ -1366,13 +1489,19 @@ def quicklook_plot_plotly(
 
         elif origin == "epd" and ptype == "spec":
             # all channels: a spectrogram of the 5 line-plot picks is mostly gaps
-            spec_fig = epd_spectrogram_figure(
-                epd_data, epd_energies, particle=epd_particle, date_range=d_range, resample=epd_resample,
-                inverse_speed=epd_inverse_speed, sensor=epd_sensor,
+            spec_fig = epd_combined_spectrogram_figure(
+                epd_sensors if epd_sensors and len(epd_sensors) > 1 else {epd_sensor: (epd_data, epd_energies)}, particle=epd_particle, date_range=d_range, resample=epd_resample,
+                inverse_speed=epd_inverse_speed, overlap=epd_overlap,
             )
-            fig.add_trace(spec_fig.data[0], row=row, col=1, secondary_y=False)
+            for tr in spec_fig.data:
+                twin = tr.yaxis == "y2"
+                fig.add_trace(tr, row=row, col=1, secondary_y=twin)
+                if not twin and tr.showscale:
+                    fig.data[-1].colorbar.update(**_colorbar_domain(fig, fig.data[-1]))
             _copy_yaxis(fig, spec_fig.layout.yaxis, row)
-            fig.data[-1].colorbar.update(**_colorbar_domain(fig, fig.data[-1]))
+            if epd_inverse_speed:  # keV twin axis, locked to the c/v axis
+                _copy_yaxis(fig, spec_fig.layout.yaxis2, row, secondary_y=True)
+                fig.update_yaxes(row=row, col=1, secondary_y=True, matches=fig.data[-2].yaxis, showgrid=False)
         elif origin == "epd":
             epd_fig = epd_flux_figure(
                 epd_data,
@@ -1401,3 +1530,18 @@ def quicklook_plot_plotly(
         margin=dict(l=70, r=60, t=30, b=60),
     )
     return fig
+
+
+if __name__ == "__main__":
+    # overlap rule: STEP e 4-60 keV vs EPT e 30-500 keV, HET from 450 keV
+    bins = {
+        "step": ([0.004, 0.01, 0.02, 0.04], [0.006, 0.01, 0.02, 0.02]),
+        "ept": ([0.03, 0.05, 0.1, 0.4], [0.02, 0.05, 0.3, 0.1]),
+        "het": ([0.45, 1.0], [0.55, 1.0]),
+    }
+    assert epd_overlap_channels(bins, "step") == {"step": [0, 1, 2, 3], "ept": [1, 2, 3], "het": [0, 1]}
+    assert epd_overlap_channels(bins, "ept") == {"ept": [0, 1, 2, 3], "step": [0, 1, 2], "het": [0, 1]}
+    assert epd_overlap_channels(bins, "both") == {"step": [0, 1, 2, 3], "ept": [0, 1, 2, 3], "het": [0, 1]}
+    vals, text = epd_kev_ticks("Electron", (1.0, 8.5))
+    assert text[:3] == ["5", "10", "20"] and np.all(np.diff(vals) < 0), (vals, text)
+    print("plotting self-check ok")
