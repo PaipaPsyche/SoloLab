@@ -18,6 +18,7 @@ from dash.exceptions import PreventUpdate
 from sololab.dash_app import plotting
 from sololab.dash_app.constants import (
     EPD_PARTICLE_OPTIONS,
+    epd_key,
     PLOT_TYPE_OPTIONS,
     RPW_HFR_PREVIEW_FREQS,
     RPW_OVERLAP_OPTIONS,
@@ -509,7 +510,7 @@ def open_epd_channels(n_clicks, prefs, sid):
     channels = (prefs or {}).get("epd", {}).get("selected_channels", [])
     meta = session_store.get(sid, "epd_meta") or {}
     particle = meta.get("particle", "Electron")
-    energies = session_store.get(sid, "epd_energies")
+    energies = session_store.get(sid, epd_key(meta.get("sensor", "ept"), "energies"))
 
     options = []
     if energies is not None:
@@ -690,17 +691,17 @@ def epd_prefs_preview(n_clicks, prefs, sid):
         if not meta:
             raise ValueError("No EPD data loaded. Import EPD data first.")
         particle = meta["particle"]
-        epd_data = session_store.get(sid, "epd_electrons_final" if particle == "Electron" else "epd_protons_final")
-        energies = session_store.get(sid, "epd_energies")
+        sensor = meta.get("sensor", "ept")
+        epd_data = session_store.get(sid, epd_key(sensor, "electrons_final" if particle == "Electron" else "protons_final"))
+        energies = session_store.get(sid, epd_key(sensor, "energies"))
         channels = (prefs or {}).get("epd", {}).get("selected_channels") or [2, 6, 14, 18, 26]
 
         day = datetime.strptime(meta["date"], "%Y-%m-%d")
         date_range = (day.replace(hour=0, minute=0, second=0), day.replace(hour=23, minute=59, second=59))
         epd_p = (prefs or {}).get("epd", {})
-        sensor = meta.get("sensor", "ept")
         if epd_p.get("type", "time profiles") == "spectrogram":
             fig = plotting.epd_spectrogram_figure(
-                epd_data, energies, particle=particle, channels=channels, date_range=date_range, resample=meta.get("resample"),
+                epd_data, energies, particle=particle, date_range=date_range, resample=meta.get("resample"),
                 inverse_speed=epd_p.get("inverse_speed", False), sensor=sensor,
             )
         else:
@@ -731,9 +732,10 @@ def epd_prefs_bkg_preview(n_clicks, sid):
         if not meta or not meta.get("bkg_enabled"):
             raise ValueError("No EPD background subtraction loaded. Enable it in Import EPD and Load first.")
         particle = meta["particle"]
-        bkg = session_store.get(sid, "epd_background")
-        bkg_std = session_store.get(sid, "epd_background_std")
-        energies = session_store.get(sid, "epd_energies")
+        sensor = meta.get("sensor", "ept")
+        bkg = session_store.get(sid, epd_key(sensor, "background"))
+        bkg_std = session_store.get(sid, epd_key(sensor, "background_std"))
+        energies = session_store.get(sid, epd_key(sensor, "energies"))
         fig = plotting.epd_bkg_figure(bkg, bkg_std, energies, particle)
         return fig, "", "success", False
     except Exception as exc:  # noqa: BLE001

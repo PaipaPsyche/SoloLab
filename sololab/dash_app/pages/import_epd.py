@@ -31,6 +31,7 @@ from sololab.dash_app.constants import (
     EPD_SENSOR_HELP,
     EPD_SENSOR_OPTIONS,
     EPD_VIEWING_OPTIONS,
+    epd_key,
 )
 from sololab.dash_app.session_store import session_store
 from sololab.dash_app.utils import epd_sources, format_dt_input, load_epd, parse_dt_input, step_electron_note
@@ -93,7 +94,7 @@ def _layout():
                                 dcc.Dropdown(
                                     id="epd-sensor",
                                     options=EPD_SENSOR_OPTIONS,
-                                    value="ept",
+                                    value="step",
                                     clearable=False,
                                 ),
                                 html.Div(EPD_SENSOR_HELP, className="small text-muted mb-2"),
@@ -238,9 +239,9 @@ def epd_download(n_clicks, date_str, sensor, viewing, sid):
         raise PreventUpdate
     try:
         df_protons, df_electrons, energies = load_epd(sensor, viewing, date_str, date_str, EPD_CACHE_DIR)
-        session_store.set(sid, "epd_protons_df", df_protons)
-        session_store.set(sid, "epd_electrons_df", df_electrons)
-        session_store.set(sid, "epd_energies", energies)
+        session_store.set(sid, epd_key(sensor, "protons_df"), df_protons)
+        session_store.set(sid, epd_key(sensor, "electrons_df"), df_electrons)
+        session_store.set(sid, epd_key(sensor, "energies"), energies)
         # what was downloaded, so LOAD/preview label it right even if the dropdowns change afterwards
         session_store.set(sid, "epd_download_info", {"sensor": sensor, "viewing": viewing})
         msg = f"EPD-{sensor.upper()} data downloaded for {date_str}."
@@ -288,10 +289,8 @@ def epd_preview(n_clicks, particle, resample, date_str, sid):
     if not n_clicks:
         raise PreventUpdate
     try:
-        df_protons = session_store.get(sid, "epd_protons_df")
-        df_electrons = session_store.get(sid, "epd_electrons_df")
-        energies = session_store.get(sid, "epd_energies")
-        epd_data = df_electrons if particle == "Electron" else df_protons
+        epd_data = _epd_selected_df(sid, particle)
+        energies = session_store.get(sid, epd_key(_epd_sensor(sid), "energies"))
 
         day = datetime.strptime(date_str, "%Y-%m-%d")
         date_range = (day.replace(hour=0, minute=0, second=0), day.replace(hour=23, minute=59, second=59))
@@ -312,9 +311,7 @@ def epd_preview(n_clicks, particle, resample, date_str, sid):
 
 
 def _epd_selected_df(sid, particle):
-    df_protons = session_store.get(sid, "epd_protons_df")
-    df_electrons = session_store.get(sid, "epd_electrons_df")
-    return df_electrons if particle == "Electron" else df_protons
+    return session_store.get(sid, epd_key(_epd_sensor(sid), "electrons_df" if particle == "Electron" else "protons_df"))
 
 
 @callback(
@@ -337,11 +334,12 @@ def epd_preview_with_bkg(n_clicks, particle, resample, bkg_start, bkg_end, poll,
         raise PreventUpdate
     try:
         df = _epd_selected_df(sid, particle)
-        energies = session_store.get(sid, "epd_energies")
+        sensor = _epd_sensor(sid)
+        energies = session_store.get(sid, epd_key(sensor, "energies"))
         start, end = parse_dt_input(bkg_start), parse_dt_input(bkg_end)
         df_sub, bkg, bkg_std = _epd_bkg_subtract(df, particle, start, end, poll)
-        session_store.set(sid, "epd_background", bkg)
-        session_store.set(sid, "epd_background_std", bkg_std)
+        session_store.set(sid, epd_key(sensor, "background"), bkg)
+        session_store.set(sid, epd_key(sensor, "background_std"), bkg_std)
 
         fig = plotting.epd_flux_figure(
             df_sub, energies, particle=particle, channels=EPD_PREVIEW_CHANNELS,
@@ -366,9 +364,10 @@ def epd_preview_with_bkg(n_clicks, particle, resample, bkg_start, bkg_end, poll,
 def epd_plot_background(n_clicks, particle, sid):
     if not n_clicks:
         raise PreventUpdate
-    bkg = session_store.get(sid, "epd_background")
-    bkg_std = session_store.get(sid, "epd_background_std")
-    energies = session_store.get(sid, "epd_energies")
+    sensor = _epd_sensor(sid)
+    bkg = session_store.get(sid, epd_key(sensor, "background"))
+    bkg_std = session_store.get(sid, epd_key(sensor, "background_std"))
+    energies = session_store.get(sid, epd_key(sensor, "energies"))
     return plotting.epd_bkg_figure(bkg, bkg_std, energies, particle), True
 
 
@@ -392,19 +391,20 @@ def epd_plot_background(n_clicks, particle, sid):
 def epd_load_click(n_clicks, date_str, particle, resample, bkg_enabled, bkg_start, bkg_end, poll, sid, status):
     if not n_clicks:
         raise PreventUpdate
-    if not session_store.has(sid, "epd_energies"):
+    info = session_store.get(sid, "epd_download_info")
+    if not info or not session_store.has(sid, epd_key(info["sensor"], "energies")):
         return dash.no_update, "Download EPD data first.", "danger", True
+    sensor = info["sensor"]
 
     df = _epd_selected_df(sid, particle)
     if bkg_enabled:
         start, end = parse_dt_input(bkg_start), parse_dt_input(bkg_end)
         df, bkg, bkg_std = _epd_bkg_subtract(df, particle, start, end, poll)
-        session_store.set(sid, "epd_background", bkg)
-        session_store.set(sid, "epd_background_std", bkg_std)
+        session_store.set(sid, epd_key(sensor, "background"), bkg)
+        session_store.set(sid, epd_key(sensor, "background_std"), bkg_std)
 
-    final_key = "epd_electrons_final" if particle == "Electron" else "epd_protons_final"
-    session_store.set(sid, final_key, df)
-    info = session_store.get(sid, "epd_download_info") or {"sensor": "ept", "viewing": "sun"}
+    session_store.set(sid, epd_key(sensor, "electrons_final" if particle == "Electron" else "protons_final"), df)
+    info = {**info, "sensors": {sensor: {"viewing": info["viewing"]}}}
     session_store.set(sid, "sources_epd", epd_sources(date_str, date_str, info["viewing"], info["sensor"]))
     session_store.set(
         sid, "epd_meta",

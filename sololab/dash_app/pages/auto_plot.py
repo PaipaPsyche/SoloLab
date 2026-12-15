@@ -26,7 +26,7 @@ from dash.exceptions import PreventUpdate
 from sololab import rpw_read, stix_read
 from sololab.dash_app import plotting
 from sololab.dash_app.constants import (
-    EPD_CACHE_DIR, EPD_PARTICLE_OPTIONS, EPD_PLOT_TYPE_OPTIONS, EPD_RESAMPLE_OPTIONS, EPD_SENSOR_HELP, EPD_SENSOR_OPTIONS, EPD_VIEWING_OPTIONS, rpw_key,
+    EPD_CACHE_DIR, EPD_PARTICLE_OPTIONS, EPD_PLOT_TYPE_OPTIONS, EPD_RESAMPLE_OPTIONS, EPD_SENSOR_HELP, EPD_SENSOR_OPTIONS, EPD_VIEWING_OPTIONS, epd_key, rpw_key,
 )
 from sololab.dash_app.session_store import session_store
 from sololab.dash_app.utils import epd_sources, format_dt_input, load_epd, order_rows, register_sources_modal, rpw_source, stix_source, step_electron_note, title_with_sources
@@ -134,7 +134,7 @@ def _controls():
                 html.H6("EPD", className="mt-3"),
                 dbc.Row(
                     [
-                        dbc.Col([html.Label("Sensor"), dbc.Select(id="ap-epd-sensor", options=EPD_SENSOR_OPTIONS, value="ept", size="sm", **keep)]),
+                        dbc.Col([html.Label("Sensor"), dbc.Select(id="ap-epd-sensor", options=EPD_SENSOR_OPTIONS, value="step", size="sm", **keep)]),
                         dbc.Col(
                             [html.Label("Viewing"), dbc.Select(id="ap-epd-viewing", options=EPD_VIEWING_OPTIONS, value="sun", size="sm", **keep)],
                             id="ap-epd-viewing-col",
@@ -339,19 +339,20 @@ def _get_or_fetch(code, sid, status, start, end, particle="Electron", sensor="ep
             "max_time": format_dt_input(max(psd["time"])), "bkg_enabled": False,
         }
     # epd
-    final_key = "epd_electrons_final" if particle == "Electron" else "epd_protons_final"
+    final_key = epd_key(sensor, "electrons_final" if particle == "Electron" else "protons_final")
     meta = session_store.get(sid, "epd_meta") or {}
     same = (meta.get("particle"), meta.get("sensor", "ept"), meta.get("viewing", "sun")) == (particle, sensor, viewing)
     cur = session_store.get(sid, final_key) if status.get("epd", {}).get("loaded") and same else None
     if cur is not None and _covers(cur.index, start, end):
-        return (cur, session_store.get(sid, "epd_energies")), None
+        return (cur, session_store.get(sid, epd_key(sensor, "energies"))), None
     df_p, df_e, energies = load_epd(sensor, viewing, start, end - timedelta(microseconds=1), EPD_CACHE_DIR)
     session_store.set(sid, "sources_epd", epd_sources(start, end - timedelta(microseconds=1), viewing, sensor))
     df = df_e if particle == "Electron" else df_p
-    for name, val in (("epd_protons_df", df_p), ("epd_electrons_df", df_e), ("epd_energies", energies), (final_key, df)):
-        session_store.set(sid, name, val)
+    for name, val in (("protons_df", df_p), ("electrons_df", df_e), ("energies", energies)):
+        session_store.set(sid, epd_key(sensor, name), val)
+    session_store.set(sid, final_key, df)
     day = f"{start:%Y-%m-%d}"
-    info = {"sensor": sensor, "viewing": viewing}
+    info = {"sensor": sensor, "viewing": viewing, "sensors": {sensor: {"viewing": viewing}}}
     session_store.set(sid, "epd_meta", {"date": day, "particle": particle, "resample": EPD_RESAMPLE_DEFAULT, "bkg_enabled": False, "bkg_poll_function": "mean", **info})
     return (df, energies), {"loaded": True, "date": day, "particle": particle, "resample": EPD_RESAMPLE_DEFAULT, "bkg_enabled": False, **info}
 
@@ -499,7 +500,7 @@ def auto_plot(n_clicks, date_str, time_str, window, selected, order, stix_ranges
     data, notes, errors = {}, [], []
     for code in selected:
         try:
-            d, entry = _get_or_fetch(code, sid, status, start, end, epd_particle or "Electron", epd_sensor or "ept", epd_viewing or "sun")
+            d, entry = _get_or_fetch(code, sid, status, start, end, epd_particle or "Electron", epd_sensor or "step", epd_viewing or "sun")
         except Exception as exc:  # noqa: BLE001 - one instrument failing shouldn't block the others
             logger.exception("Auto plot fetch failed for %s", code)
             errors.append(f"{LABELS[code]}: {exc}")
@@ -565,7 +566,7 @@ def auto_plot(n_clicks, date_str, time_str, window, selected, order, stix_ranges
             epd_zero_as_gap=True,
             epd_mode="spec" if epd_plot_type == "spectrogram" else "curve",
             epd_inverse_speed=bool(epd_inverse_speed),
-            epd_sensor=epd_sensor or "ept",
+            epd_sensor=epd_sensor or "step",
             fontsize=11,
             linewidth=1.5,
             height_per_panel=200,

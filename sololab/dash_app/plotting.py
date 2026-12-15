@@ -933,12 +933,14 @@ def _epd_channel_edges(low, width):
 
 
 def epd_spectrogram_figure(
-    epd_df, energies_ept, particle="Electron", channels=None, date_range=None, resample=None, logscale=True, height=420,
+    epd_df, energies_ept, particle="Electron", date_range=None, resample=None, logscale=True, height=420,
     inverse_speed=False, sensor="ept",
 ):
     """EPD flux spectrogram - same idea as rpw_psd_figure/stix_spectrogram_figure:
     a time x energy-channel heatmap colored by flux, instead of one line per
-    channel. Cells span each channel's energy bin (see _epd_channel_edges).
+    channel. Always every energy channel - the user's channel selection is
+    only for the flux time profiles (epd_flux_figure). Cells span each
+    channel's energy bin (see _epd_channel_edges).
 
     inverse_speed: y = c/v (1/beta) of the bin edges instead of energy,
     following the velocity-dispersion-analysis convention used for EPD
@@ -952,8 +954,7 @@ def epd_spectrogram_figure(
         start, end = date_range
         df = df.loc[(df.index > start) & (df.index <= end)]
 
-    n_channels = len(energies_ept[f"{particle}_Bins_Low_Energy"])
-    channels = [c for c in (channels if channels is not None else range(n_channels)) if c < n_channels] or list(range(n_channels))
+    channels = list(range(len(energies_ept[f"{particle}_Bins_Low_Energy"])))
     flux = df[f"{particle}_Flux"][[f"{particle}_Flux_{c}" for c in channels]]
 
     freq = _epd_resample_freq(resample)

@@ -16,7 +16,7 @@ import gzip
 import pickle
 from datetime import datetime
 
-from sololab.dash_app.constants import rpw_key
+from sololab.dash_app.constants import epd_key, rpw_key
 from sololab.dash_app.session_store import session_store
 from sololab.dash_app.utils import format_dt_input
 
@@ -35,21 +35,42 @@ def build_payload(sid):
             "data": session_store.get(sid, rpw_key("tnr", "psd_final")),
             "meta": session_store.get(sid, rpw_key("tnr", "meta")),
         },
-        "epd": {
-            "meta": session_store.get(sid, "epd_meta"),
-            "final_protons": session_store.get(sid, "epd_protons_final"),
-            "final_electrons": session_store.get(sid, "epd_electrons_final"),
-            "energies": session_store.get(sid, "epd_energies"),
-            # unlike STIX/RPW, EPD's background isn't embedded in the
-            # final data itself - it lives in its own session_store slot
-            # (see import_epd.py's epd_load_click/epd_preview_with_bkg),
-            # so it needs saving separately too.
-            "background": session_store.get(sid, "epd_background"),
-            "background_std": session_store.get(sid, "epd_background_std"),
-        },
+        "epd": _build_epd(sid),
         # download links shown by the pages' data-sources pop-up
         "sources": {code: session_store.get(sid, f"sources_{code}") for code in ("stix", "hfr", "tnr", "epd")},
     }
+
+
+# per-sensor slots saved in a pack. Unlike STIX/RPW, EPD's background isn't
+# embedded in the final data - it lives in its own session_store slot - so it
+# is saved separately too.
+EPD_PACK_KEYS = ("protons_final", "electrons_final", "energies", "background", "background_std")
+
+
+def _build_epd(sid):
+    meta = session_store.get(sid, "epd_meta")
+    sensors = (meta or {}).get("sensors") or ([meta.get("sensor", "ept")] if meta else [])
+    return {"meta": meta, "sensors": {s: {k: session_store.get(sid, epd_key(s, k)) for k in EPD_PACK_KEYS} for s in sensors}}
+
+
+def _epd_pack_sensors(epd):
+    """{sensor: {EPD_PACK_KEYS...}} from a pack's "epd" entry. Packs saved
+    before multi-sensor support hold one sensor's data at top level
+    ("final_*", or the even older raw "df_*" - loaded without its background
+    subtraction, whose time range was never saved) and name it in
+    meta["sensor"] (absent = EPT, the only sensor back then)."""
+    if "sensors" in epd:
+        return epd["sensors"]
+    if epd.get("energies") is None:
+        return {}
+    sensor = (epd.get("meta") or {}).get("sensor", "ept")
+    return {sensor: {
+        "protons_final": epd.get("final_protons", epd.get("df_protons")),
+        "electrons_final": epd.get("final_electrons", epd.get("df_electrons")),
+        "energies": epd["energies"],
+        "background": epd.get("background"),
+        "background_std": epd.get("background_std"),
+    }}
 
 
 def payload_to_bytes(payload):
@@ -104,31 +125,23 @@ def apply_payload(sid, payload):
             }
 
     epd = payload.get("epd") or {}
-    if epd.get("energies") is not None:
-        meta = epd.get("meta") or {}
-        # "final_*" is the actual plottable data (post background
-        # subtraction, if any); fall back to the older pre-fix pack format's
-        # raw "df_*" so a pack saved before this fix still loads (without
-        # its background subtraction, since the bkg time range was never
-        # saved either way).
-        final_protons = epd.get("final_protons", epd.get("df_protons"))
-        final_electrons = epd.get("final_electrons", epd.get("df_electrons"))
-        if final_protons is not None:
-            session_store.set(sid, "epd_protons_final", final_protons)
-        if final_electrons is not None:
-            session_store.set(sid, "epd_electrons_final", final_electrons)
-        session_store.set(sid, "epd_energies", epd.get("energies"))
+    sensors = _epd_pack_sensors(epd)
+    if sensors:
+        meta = dict(epd.get("meta") or {})
+        meta.setdefault("sensor", next(iter(sensors)))
+        meta.setdefault("sensors", {s: {"viewing": meta.get("viewing", "sun")} for s in sensors})
+        for s, slots in sensors.items():
+            for k, v in slots.items():
+                if v is not None:
+                    session_store.set(sid, epd_key(s, k), v)
         session_store.set(sid, "epd_meta", meta)
-        if epd.get("background") is not None:
-            session_store.set(sid, "epd_background", epd["background"])
-        if epd.get("background_std") is not None:
-            session_store.set(sid, "epd_background_std", epd["background_std"])
         status["epd"] = {
             "loaded": True,
             "date": meta.get("date"),
             "particle": meta.get("particle"),
             "resample": meta.get("resample"),
-            "sensor": meta.get("sensor", "ept"),
+            "sensor": meta["sensor"],
+            "sensors": meta["sensors"],
         }
 
     return status
@@ -143,3 +156,27 @@ def suggested_filename(status):
     ]
     tag_str = "_".join(tags) if tags else "none"
     return f"sololab_{datetime.now().strftime('%Y%m%dT%H%M')}_{tag_str}.pkl"
+
+
+if __name__ == "__main__":
+    # legacy single-sensor pack -> per-sensor slots -> new pack, nothing lost
+    import uuid
+
+    import pandas as pd
+
+    sid = f"selftest-{uuid.uuid4()}"
+    df = pd.DataFrame({"x": [1.0]})
+    legacy = {"epd": {"meta": {"date": "2024-12-12", "particle": "Electron"}, "final_electrons": df,
+                      "energies": {"e": 1}, "background": [0.5]}}
+    st = apply_payload(sid, legacy)["epd"]
+    assert st["sensor"] == "ept" and st["sensors"] == {"ept": {"viewing": "sun"}}, st
+    assert session_store.get(sid, epd_key("ept", "electrons_final")).equals(df)
+    new = build_payload(sid)["epd"]
+    assert new["sensors"]["ept"]["background"] == [0.5] and new["sensors"]["ept"]["protons_final"] is None
+    sid2 = f"selftest-{uuid.uuid4()}"
+    assert apply_payload(sid2, {"epd": new})["epd"]["sensors"] == {"ept": {"viewing": "sun"}}
+    assert session_store.get(sid2, epd_key("ept", "energies")) == {"e": 1}
+    for s in (sid, sid2):
+        for k in ("epd_meta", *(epd_key("ept", k) for k in EPD_PACK_KEYS)):
+            session_store.delete(s, k)
+    print("data_pack self-check ok")

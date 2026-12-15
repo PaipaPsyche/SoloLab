@@ -321,10 +321,17 @@ def load_epd(sensor, viewing, first_day, last_day, cache_dir):
             return pd.concat({f"{dst}_Flux": cols.set_axis([f"{dst}_Flux_{i}" for i in range(n)], axis=1)}, axis=1)
 
         energies = {f"Ion_{k}": meta[k] for k in ("Bins_Text", "Bins_Low_Energy", "Bins_Width")}
-        energies.update({k: meta[k] for k in ("Electron_Bins_Text", "Electron_Bins_Low_Energy", "Electron_Bins_Width")})
+        if "Electron_Bins_Text" in meta:
+            energies.update({k: meta[k] for k in ("Electron_Bins_Text", "Electron_Bins_Low_Energy", "Electron_Bins_Width")})
+        else:  # step-rates (before 2021-10-22): Electron_Avg_Bins_*, text in keV -> MeV like every other sensor
+            low, width = np.ravel(meta["Electron_Avg_Bins_Low_Energy"]), np.ravel(meta["Electron_Avg_Bins_Width"])
+            energies.update({
+                "Electron_Bins_Low_Energy": low, "Electron_Bins_Width": width,
+                "Electron_Bins_Text": [f"{lo:.4f} - {lo + w:.4f} MeV" for lo, w in zip(low, width)],
+            })
         return (
             block("Magnet_Avg", "Ion", len(meta["Bins_Low_Energy"])),
-            block("Electron_Avg", "Electron", len(meta["Electron_Bins_Low_Energy"])),
+            block("Electron_Avg", "Electron", len(energies["Electron_Bins_Low_Energy"])),
             energies,
         )
     df_p, df_e, energies = out

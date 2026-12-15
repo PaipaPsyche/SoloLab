@@ -29,7 +29,7 @@ EPD_PARTICLE_OPTIONS = [{"label": "Electron", "value": "Electron"}, {"label": "P
 # Sensors solo_epd_loader (0.4.x) can read; SIS isn't supported by it, so it isn't offered.
 # utils.load_epd maps HET's "H_*" and STEP's Magnet/Electron_Avg keys onto the EPT names above.
 EPD_SENSOR_OPTIONS = [{"label": "EPT", "value": "ept"}, {"label": "HET", "value": "het"}, {"label": "STEP", "value": "step"}]
-EPD_SENSOR_HELP = "EPT: e 0.03-0.5 MeV, p 0.05-6 MeV. HET: e 0.45-19 MeV, p 7-105 MeV. STEP: e 4-63 keV, ions 6-68 keV (one telescope)."
+EPD_SENSOR_HELP = "EPT: e 0.03-0.5 MeV, p 0.05-6 MeV. HET: e 0.45-19 MeV, p 7-105 MeV. STEP: e 4-63 keV, ions 6-68 keV; before 2021-10-22 e 4-81, ions 6-87 keV (one telescope)."
 EPD_VIEWING_OPTIONS = ["sun", "asun", "north", "south"]  # EPT/HET telescopes; STEP has a single one
 EPD_PLOT_TYPE_OPTIONS = ["time profiles", "spectrogram"]
 
@@ -108,3 +108,9 @@ DEFAULT_INSTRUMENT_STATUS = {
 def rpw_key(data_type, suffix):
     """data_type in {'hfr','tnr'} -> e.g. rpw_key('hfr','psd_final') == 'rpw_hfr_psd_final'."""
     return f"rpw_{data_type}_{suffix}"
+
+
+def epd_key(sensor, suffix):
+    """Per-sensor EPD session key: epd_key('step', 'electrons_final') == 'epd_step_electrons_final'.
+    The plotted sensor(s) are listed in epd_meta["sensors"] ("sensor" = the first one)."""
+    return f"epd_{sensor}_{suffix}"

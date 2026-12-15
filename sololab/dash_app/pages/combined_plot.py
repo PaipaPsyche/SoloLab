@@ -20,7 +20,7 @@ from dash import ALL, Input, Output, State, callback, dcc, html
 from dash.exceptions import PreventUpdate
 
 from sololab.dash_app import plotting
-from sololab.dash_app.constants import DEFAULT_PLOT_PREFS, INSTRUMENT_ORDER, rpw_key
+from sololab.dash_app.constants import DEFAULT_PLOT_PREFS, INSTRUMENT_ORDER, epd_key, rpw_key
 from sololab.dash_app.session_store import session_store
 from sololab.dash_app.utils import format_dt_input, order_rows, parse_dt_input, register_sources_modal, title_with_sources
 
@@ -314,8 +314,9 @@ def render_combined_plot(n_clicks, display, date_range_enabled, date_start, date
             epd_meta = session_store.get(sid, "epd_meta") or {}
             epd_particle = epd_meta.get("particle", "Electron")
             epd_resample = epd_meta.get("resample")
-            epd_data = session_store.get(sid, "epd_electrons_final" if epd_particle == "Electron" else "epd_protons_final")
-            epd_energies = session_store.get(sid, "epd_energies")
+            epd_s = epd_meta.get("sensor", "ept")
+            epd_data = session_store.get(sid, epd_key(epd_s, "electrons_final" if epd_particle == "Electron" else "protons_final"))
+            epd_energies = session_store.get(sid, epd_key(epd_s, "energies"))
 
         fig = plotting.quicklook_plot_plotly(
             stix_counts=stix_counts,
