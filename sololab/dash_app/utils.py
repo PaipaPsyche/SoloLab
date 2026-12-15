@@ -103,7 +103,10 @@ def status_badge_content(key, info):
     if not info or not info.get("loaded"):
         return label, "danger", "No data loaded"
     if key == "epd":
-        tooltip = f"Loaded | {info.get('date')} | {(info.get('sensor') or 'ept').upper()} | {info.get('particle')} | {info.get('resample')}"
+        # every loaded sensor; EPT/HET with their viewing (STEP has one telescope)
+        sensors = info.get("sensors") or {info.get("sensor") or "ept": {"viewing": info.get("viewing", "sun")}}
+        names = ", ".join(s.upper() + ("" if s == "step" else f" ({v.get('viewing', 'sun')})") for s, v in sensors.items())
+        tooltip = f"Loaded | {info.get('date')} | {names} | {info.get('particle')} | {info.get('resample')}"
     else:
         tooltip = f"Loaded | {info.get('min_time')} to {info.get('max_time')}"
     return label, "success", tooltip
