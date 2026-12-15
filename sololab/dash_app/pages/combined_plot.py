@@ -99,13 +99,13 @@ register_sources_modal("cp")
     Output("cp-date-range-enabled", "value"),
     Output("cp-linewidth", "value"),
     Output("cp-fontsize", "value"),
-    Input("url", "pathname"),
+    # fires when this page's layout mounts (link or full reload); url.pathname
+    # missed full reloads and could fire before the layout was in the DOM
+    Input("cp-plot-btn", "id"),
     State("plot-prefs-store", "data"),
-    prevent_initial_call=True,
+    prevent_initial_call="initial_duplicate",
 )
-def restore_combined_prefs(pathname, prefs):
-    if pathname != "/combined-plot":
-        raise PreventUpdate
+def restore_combined_prefs(_, prefs):
     cp = (prefs or {}).get("combined", DEFAULT_PLOT_PREFS["combined"])
     return (
         cp.get("display_instruments", []),
