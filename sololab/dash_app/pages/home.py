@@ -70,7 +70,7 @@ layout = dbc.Container(
                     [
                         html.B("Import"),
                         " - STIX (upload a FITS file, or search/download directly from the STIX "
-                        "Data Center), RPW (upload a CDF, or download directly from CDAWeb), EPD "
+                        "Data Center), RPW (upload a CDF, or download directly from SOAR), EPD "
                         "(auto-downloaded for a given day via solo-epd-loader).",
                     ]
                 ),

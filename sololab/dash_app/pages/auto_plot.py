@@ -255,7 +255,7 @@ def _stix_fetch(start, end):
 def _rpw_day_path(day, data_type):
     folder = os.path.join(RPW_CACHE_DIR, data_type)
     hits = glob.glob(os.path.join(folder, f"*{data_type}*{day:%Y%m%d}*.cdf"))
-    return hits[0] if hits else rpw_read.rpw_download_cdaweb_file(day, data_type, folder)
+    return hits[0] if hits else rpw_read.rpw_download_file(day, data_type, folder)
 
 
 def join_psds(psds):
@@ -285,7 +285,7 @@ def _rpw_fetch(start, end, data_type):
         except FileNotFoundError:
             missing.append(f"{day}")
     if not psds:
-        raise FileNotFoundError(f"no RPW-{data_type.upper()} L3 files on CDAWeb for {', '.join(missing)}")
+        raise FileNotFoundError(f"no RPW-{data_type.upper()} L3 files on SOAR or CDAWeb for {', '.join(missing)}")
     return join_psds(psds), sources
 
 

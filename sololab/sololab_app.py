@@ -1047,11 +1047,11 @@ class ImportStixDialog(QDialog):
         
         return result
 class DownloadRpwDataDialog(QDialog):
-    """Query the CDAWeb RPW-HFR/TNR L3 archive (cdaweb.gsfc.nasa.gov) for a
+    """Query SOAR (CDAWeb as fallback) RPW-HFR/TNR L3 archive for a
     year's worth of daily files and download one to a chosen directory, so
     the user doesn't have to find/download a file manually before using
     ImportRpwHfrDialog/ImportRpwTnrDialog. RPW L3 files are daily, so no
-    time-of-day is needed - only a date, restricted to what CDAWeb actually
+    time-of-day is needed - only a date, restricted to what the archive actually
     publishes (queried live, not guessed)."""
 
     def __init__(self, data_type, parent=None):
@@ -1109,16 +1109,16 @@ class DownloadRpwDataDialog(QDialog):
         self._on_selection_changed()
 
         try:
-            self._available_dates = rpw_cdaweb_list_available_dates(self.data_type, year)
+            self._available_dates = rpw_list_available_dates(self.data_type, year)
         except Exception as e:
             logger.exception("Unhandled error")
-            QMessageBox.critical(self, "Query Error", f"Error querying CDAWeb:\n{str(e)}")
+            QMessageBox.critical(self, "Query Error", f"Error querying SOAR/CDAWeb:\n{str(e)}")
             return
 
         if not self._available_dates:
             QMessageBox.information(
                 self, "No results",
-                f"No RPW-{self.data_type.upper()} L3 files found for {year} on CDAWeb.",
+                f"No RPW-{self.data_type.upper()} L3 files found for {year} on SOAR or CDAWeb.",
             )
             return
 
@@ -1146,7 +1146,7 @@ class DownloadRpwDataDialog(QDialog):
             return
         date = items[0].data(Qt.UserRole)
         try:
-            path = rpw_download_cdaweb_file(date, self.data_type, dest_dir)
+            path = rpw_download_file(date, self.data_type, dest_dir)
         except FileNotFoundError as e:
             QMessageBox.warning(self, "Download failed", str(e))
             return
@@ -1187,8 +1187,8 @@ class ImportRpwHfrDialog(QDialog):
         hfr_btn = QPushButton("Browse...")
         hfr_btn.clicked.connect(lambda: self._browse(self.rpw_hfr_edit))
 
-        # Download from CDAWeb button
-        download_rpw_btn = QPushButton("Download from CDAWeb...")
+        # Download from SOAR (CDAWeb fallback) button
+        download_rpw_btn = QPushButton("Download from SOAR...")
         download_rpw_btn.clicked.connect(self._open_download_dialog)
 
         # Preview button
@@ -1582,8 +1582,8 @@ class ImportRpwTnrDialog(QDialog):
         tnr_btn = QPushButton("Browse...")
         tnr_btn.clicked.connect(lambda: self._browse(self.rpw_tnr_edit))
 
-        # Download from CDAWeb button
-        download_rpw_btn = QPushButton("Download from CDAWeb...")
+        # Download from SOAR (CDAWeb fallback) button
+        download_rpw_btn = QPushButton("Download from SOAR...")
         download_rpw_btn.clicked.connect(self._open_download_dialog)
 
         # Preview button

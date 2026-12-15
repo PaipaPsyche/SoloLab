@@ -16,7 +16,7 @@ import pandas as pd
 from dash import Input, Output, State, callback, dash_table, html
 from dash.exceptions import PreventUpdate
 
-from sololab.rpw_read import RPW_CDAWEB_BASE_URL, RPW_CDAWEB_L3_TYPES
+from sololab.rpw_read import RPW_CDAWEB_L3_TYPES
 from sololab.values import std_date_fmt
 
 # All datetime text inputs in the Dash app (bkg start/end, combined-plot
@@ -238,7 +238,7 @@ def rpw_source(filename):
     data_type, day = m.group(1), datetime.strptime(m.group(2), "%Y%m%d")
     return {
         "label": f"RPW-{data_type.upper()} L3, {day:%Y-%m-%d}",
-        "url": f"{RPW_CDAWEB_BASE_URL}/{RPW_CDAWEB_L3_TYPES[data_type]}/{day:%Y}/{m.group(0)}",
+        "url": f"{SOAR_DOWNLOAD_URL}solo_L3_rpw-{RPW_CDAWEB_L3_TYPES[data_type]}_{day:%Y%m%d}",
     }
 
 

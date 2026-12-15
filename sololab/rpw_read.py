@@ -147,6 +147,83 @@ def rpw_download_cdaweb_file(date, data_type, download_dir):
     return dest_path
 
 
+# --- RPW L3 SOAR download (primary; CDAWeb above is the fallback) ----------
+#
+# SOAR names the same files solo_L3_rpw-hfr-surv-flux_20250114_V02.cdf; they
+# are saved under CDAWeb's lower-case name so downstream regexes/globs and
+# rpw_source() keep working whichever server served the file.
+
+_SOAR_TAP_URL = "https://soar.esac.esa.int/soar-sl-tap/tap/sync"
+_SOAR_DATA_URL = "https://soar.esac.esa.int/soar-sl-tap/data?retrieval_type=LAST_PRODUCT&product_type=SCIENCE&data_item_id="
+
+
+def _soar_cdaweb_name(soar_name):
+    return re.sub(r"_V(\d+)\.cdf$", r"_v\1.cdf", soar_name.replace("solo_L3", "solo_l3"))
+
+
+def rpw_soar_list_available_dates(data_type, year):
+    """Same contract as rpw_cdaweb_list_available_dates, from SOAR's TAP."""
+    import json
+    import urllib.parse
+
+    if data_type not in RPW_CDAWEB_L3_TYPES:
+        raise ValueError(f"data_type must be one of {list(RPW_CDAWEB_L3_TYPES)}, got {data_type!r}")
+    query = (
+        f"select data_item_id from v_sc_data_item where descriptor='rpw-{RPW_CDAWEB_L3_TYPES[data_type]}' "
+        f"and level='L3' and begin_time >= '{year}-01-01' and begin_time < '{year + 1}-01-01'"
+    )
+    params = urllib.parse.urlencode({"REQUEST": "doQuery", "LANG": "ADQL", "FORMAT": "json", "QUERY": query})
+    with urllib.request.urlopen(f"{_SOAR_TAP_URL}?{params}", timeout=30) as resp:
+        rows = json.load(resp)["data"]
+    out = {}
+    for (item,) in rows:  # solo_L3_rpw-hfr-surv-flux_20250114
+        out[datetime.strptime(item[-8:], "%Y%m%d")] = _soar_cdaweb_name(item) + ".cdf"
+    return out
+
+
+def rpw_soar_download_file(date, data_type, download_dir):
+    """Same contract as rpw_download_cdaweb_file, from SOAR."""
+    date = _parse_calendar_date(date)
+    if data_type not in RPW_CDAWEB_L3_TYPES:
+        raise ValueError(f"data_type must be one of {list(RPW_CDAWEB_L3_TYPES)}, got {data_type!r}")
+    item = f"solo_L3_rpw-{RPW_CDAWEB_L3_TYPES[data_type]}_{date:%Y%m%d}"
+    try:
+        resp = urllib.request.urlopen(_SOAR_DATA_URL + item, timeout=120)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (400, 404):
+            raise FileNotFoundError(f"No RPW-{data_type.upper()} L3 file on SOAR for {date:%Y-%m-%d}.") from exc
+        raise
+    with resp:
+        m = re.search(r'filename="?([^";]+)', resp.headers.get("Content-Disposition", ""))
+        if not m:  # SOAR answers 200 with an empty/error body for unknown items
+            raise FileNotFoundError(f"No RPW-{data_type.upper()} L3 file on SOAR for {date:%Y-%m-%d}.")
+        os.makedirs(download_dir, exist_ok=True)
+        dest_path = os.path.join(download_dir, _soar_cdaweb_name(m.group(1)))
+        with open(dest_path + ".part", "wb") as f:
+            shutil.copyfileobj(resp, f)
+    os.replace(dest_path + ".part", dest_path)
+    return dest_path
+
+
+def rpw_list_available_dates(data_type, year):
+    """SOAR first; CDAWeb if SOAR is unreachable or lists nothing."""
+    try:
+        out = rpw_soar_list_available_dates(data_type, year)
+        if out:
+            return out
+    except (OSError, ValueError, KeyError):  # network errors are OSErrors; bad JSON -> ValueError
+        pass
+    return rpw_cdaweb_list_available_dates(data_type, year)
+
+
+def rpw_download_file(date, data_type, download_dir):
+    """SOAR first; CDAWeb if SOAR fails or doesn't have the day."""
+    try:
+        return rpw_soar_download_file(date, data_type, download_dir)
+    except OSError:  # FileNotFoundError, URLError, HTTPError, resets are all OSErrors
+        return rpw_download_cdaweb_file(date, data_type, download_dir)
+
+
 def rpw_read_tnr_cdf(filepath, sensor=4, start_index=0, end_index=-99, data_index=0):
 
     data_L2 = cdflib.CDF(filepath)

@@ -33,13 +33,13 @@ PREVIEW_FREQUENCY_RANGE = [0, 17000]
 
 
 def _download_rpw_bytes(date, data_type):
-    """Download one day's RPW-HFR/TNR L3 file from CDAWeb into a throwaway
+    """Download one day's RPW-HFR/TNR L3 file (SOAR, CDAWeb fallback) into a throwaway
     server-side temp dir, read it back as bytes, then clean up - same
     reasoning as import_stix.py's _download_stix_bytes: the file only needs
     to reach session_store, not persist on disk."""
     tmp_dir = tempfile.mkdtemp()
     try:
-        path = rpw_read.rpw_download_cdaweb_file(date, data_type, tmp_dir)
+        path = rpw_read.rpw_download_file(date, data_type, tmp_dir)
         filename = os.path.basename(path)
         with open(path, "rb") as f:
             data = f.read()
@@ -72,7 +72,7 @@ def make_rpw_import_layout(data_type):
                                     ),
                                     html.Div(id=f"{p}-filename", className="text-muted small mt-1"),
                                     html.Hr(),
-                                    html.H5("Or download from CDAWeb"),
+                                    html.H5("Or download from SOAR"),
                                     dbc.Row(
                                         [
                                             dbc.Col(
@@ -270,16 +270,16 @@ def register_rpw_import_callbacks(data_type):
         if year is None or month is None:
             return [], None, "Enter a valid year and month.", "warning", True
         try:
-            # CDAWeb only publishes a per-year listing (see
-            # rpw_cdaweb_list_available_dates's docstring) - narrowing to one
+            # The archive listing is per-year (see
+            # rpw_list_available_dates) - narrowing to one
             # month is done here rather than adding a second remote query.
-            available = rpw_read.rpw_cdaweb_list_available_dates(data_type, int(year))
+            available = rpw_read.rpw_list_available_dates(data_type, int(year))
             available = {d: f for d, f in available.items() if d.month == int(month)}
         except Exception as exc:  # noqa: BLE001
             logger.exception("Unhandled error in callback")
             return [], None, str(exc), "danger", True
         if not available:
-            return [], None, f"No RPW-{data_type.upper()} L3 files found for {int(year)}-{int(month):02d} on CDAWeb.", "warning", True
+            return [], None, f"No RPW-{data_type.upper()} L3 files found for {int(year)}-{int(month):02d} on SOAR or CDAWeb.", "warning", True
 
         type_label = data_type.upper()
         options = [
