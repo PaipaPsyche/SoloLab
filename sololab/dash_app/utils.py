@@ -344,7 +344,7 @@ def load_epd(sensor, viewing, first_day, last_day, cache_dir):
     return df_p, df_e, energies
 
 
-def step_electron_note(df_electrons):
+def step_electron_note(df_electrons, suggest_ept=True):
     """STEP has no electron channels of its own: calc_electrons derives them
     (Integral - Magnet) and masks every ion-contaminated sample, so outside
     strong electron events most of the series is NaN. Say so instead of
@@ -352,7 +352,7 @@ def step_electron_note(df_electrons):
     finite = float(np.isfinite(df_electrons["Electron_Flux"].to_numpy()).mean())
     return (
         f"EPD-STEP electrons are derived (Integral - Magnet) and masked where ion-contaminated: "
-        f"only {finite:.1%} of samples are valid here. Use EPT for 30-470 keV electrons."
+        f"only {finite:.1%} of samples are valid here." + (" Use EPT for 30-470 keV electrons." if suggest_ept else "")
     )
 
 

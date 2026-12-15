@@ -1204,7 +1204,7 @@ def resolve_common_time_range(time_arrays, date_range=None, exact=False):
     return start, end, label
 
 
-def resolve_combined_panels(display, rpw_mode, stix_mode, hfr_frequencies, tnr_frequencies, epd_mode="curve"):
+def resolve_combined_panels(display, rpw_mode, stix_mode, hfr_frequencies, tnr_frequencies, epd_mode="curve", epd_sensors=()):
     """Port of the plots_todo loop in quicklook_plot (quicklooks.py
     ~889-906) - one panel id per row of the combined figure, in the order
     instruments were selected.
@@ -1214,7 +1214,10 @@ def resolve_combined_panels(display, rpw_mode, stix_mode, hfr_frequencies, tnr_f
     hfr_frequencies panels every time `disp` is 'tnr' OR 'hfr', so
     selecting both HFR and TNR together with mode="curve" silently
     duplicates every curve panel. Here each instrument's curve panels are
-    only emitted once, when disp matches that instrument."""
+    only emitted once, when disp matches that instrument.
+
+    epd_sensors: with 2+ sensors, time profiles get one panel per sensor
+    ("epd_curve_<sensor>"); the spectrogram stays one combined panel."""
     plots_todo = []
     for disp in display:
         if disp in ("tnr", "hfr"):
@@ -1230,7 +1233,12 @@ def resolve_combined_panels(display, rpw_mode, stix_mode, hfr_frequencies, tnr_f
             elif stix_mode == "curve":
                 plots_todo.append("stix_curve_0")
         if disp == "epd":
-            plots_todo.append("epd_spec_0" if epd_mode == "spec" else "epd_curve_0")
+            if epd_mode == "spec":
+                plots_todo.append("epd_spec_0")
+            elif len(epd_sensors) > 1:
+                plots_todo += [f"epd_curve_{s}" for s in EPD_OVERLAP_PRIORITY["both"] if s in epd_sensors]
+            else:
+                plots_todo.append("epd_curve_0")
     return plots_todo
 
 
@@ -1332,8 +1340,8 @@ def quicklook_plot_plotly(
 
     epd_sensors: {sensor: (df, energies)} - with 2+ sensors the EPD
     spectrogram panel combines them (epd_combined_spectrogram_figure,
-    epd_overlap); time profiles still show one sensor, the first in
-    EPD_OVERLAP_PRIORITY order, when epd_data isn't given."""
+    epd_overlap); time profiles get one panel per sensor. epd_channels may
+    then be {sensor: channels}."""
     if epd_sensors and epd_data is None:
         epd_sensor = next(s for s in EPD_OVERLAP_PRIORITY["both"] if s in epd_sensors)
         epd_data, epd_energies = epd_sensors[epd_sensor]
@@ -1374,7 +1382,7 @@ def quicklook_plot_plotly(
         )
     d_range = (start, end)
 
-    plots_todo = resolve_combined_panels(display, rpw_mode, stix_mode, hfr_frequencies, tnr_frequencies, epd_mode)
+    plots_todo = resolve_combined_panels(display, rpw_mode, stix_mode, hfr_frequencies, tnr_frequencies, epd_mode, list(epd_sensors or ()))
     if not plots_todo:
         raise ValueError("Nothing to plot for the current display/mode selection.")
     n_plots = len(plots_todo)
@@ -1503,16 +1511,18 @@ def quicklook_plot_plotly(
                 _copy_yaxis(fig, spec_fig.layout.yaxis2, row, secondary_y=True)
                 fig.update_yaxes(row=row, col=1, secondary_y=True, matches=fig.data[-2].yaxis, showgrid=False)
         elif origin == "epd":
+            s = detail if detail in (epd_sensors or {}) else epd_sensor
+            df, en = epd_sensors[s] if detail in (epd_sensors or {}) else (epd_data, epd_energies)
             epd_fig = epd_flux_figure(
-                epd_data,
-                epd_energies,
+                df,
+                en,
                 particle=epd_particle,
-                channels=epd_channels,
+                channels=epd_channels[s] if isinstance(epd_channels, dict) else epd_channels,
                 date_range=d_range,
                 round_epd_label=epd_round_label,
                 resample=epd_resample,
                 zero_as_gap=epd_zero_as_gap,
-                sensor=epd_sensor,
+                sensor=s,
             )
             start_idx = len(fig.data)
             for tr in epd_fig.data:

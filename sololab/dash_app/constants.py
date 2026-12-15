@@ -28,10 +28,12 @@ EPD_RESAMPLE_DEFAULT = "1min"
 EPD_PARTICLE_OPTIONS = [{"label": "Electron", "value": "Electron"}, {"label": "Proton", "value": "Ion"}]
 # Sensors solo_epd_loader (0.4.x) can read; SIS isn't supported by it, so it isn't offered.
 # utils.load_epd maps HET's "H_*" and STEP's Magnet/Electron_Avg keys onto the EPT names above.
-EPD_SENSOR_OPTIONS = [{"label": "EPT", "value": "ept"}, {"label": "HET", "value": "het"}, {"label": "STEP", "value": "step"}]
+EPD_SENSOR_OPTIONS = [{"label": "STEP", "value": "step"}, {"label": "EPT", "value": "ept"}, {"label": "HET", "value": "het"}]  # low to high energy
 EPD_SENSOR_HELP = "EPT: e 0.03-0.5 MeV, p 0.05-6 MeV. HET: e 0.45-19 MeV, p 7-105 MeV. STEP: e 4-63 keV, ions 6-68 keV; before 2021-10-22 e 4-81, ions 6-87 keV (one telescope)."
 EPD_VIEWING_OPTIONS = ["sun", "asun", "north", "south"]  # EPT/HET telescopes; STEP has a single one
 EPD_PLOT_TYPE_OPTIONS = ["time profiles", "spectrogram"]
+# who keeps an energy range two sensors share in a combined spectrogram (plotting.EPD_OVERLAP_PRIORITY)
+EPD_OVERLAP_OPTIONS = [{"label": "Prefer STEP", "value": "step"}, {"label": "Prefer EPT", "value": "ept"}, {"label": "Show both", "value": "both"}]
 
 PLOT_TYPE_OPTIONS = ["spectrogram", "time profiles", "overlay"]
 RPW_OVERLAP_OPTIONS = ["Only TNR", "Only HFR", "Both"]
