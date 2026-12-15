@@ -1542,7 +1542,47 @@ def quicklook_plot_plotly(
     return fig
 
 
+def epd_default_channels(energies, particle, preferred=(2, 6, 14, 18, 26)):
+    """The preferred light-curve channels that exist in this sensor; every
+    channel of a sensor with only a few bins (HET electrons: 4)."""
+    n = len(energies[f"{particle}_Bins_Low_Energy"])
+    ch = [c for c in preferred if c < n]
+    return ch if len(ch) >= 3 else list(range(n))
+
+
+def epd_preview_figure(sensors, particle, resample, date_range, channels=None, spectrogram=False, inverse_speed=False, overlap="step"):
+    """Single-page EPD figure for one or more sensors ({sensor: (df, energies)}):
+    the spectrogram (combined when 2+ sensors), or time profiles - one sensor
+    is the plain flux figure, several get one panel each. channels:
+    {sensor: [bins]}, missing sensors get epd_default_channels."""
+    if spectrogram:
+        return epd_combined_spectrogram_figure(
+            sensors, particle=particle, date_range=date_range, resample=resample, inverse_speed=inverse_speed, overlap=overlap,
+        )
+    ch = {s: (channels or {}).get(s) or epd_default_channels(en, particle) for s, (_, en) in sensors.items()}
+    if len(sensors) == 1:
+        (s, (df, energies)), = sensors.items()
+        return epd_flux_figure(df, energies, particle=particle, channels=ch[s], date_range=date_range, resample=resample, sensor=s)
+    return quicklook_plot_plotly(
+        epd_sensors=sensors, display=("epd",), date_range=date_range, exact_date_range=True, epd_mode="curve",
+        epd_particle=particle, epd_resample=resample, epd_channels=ch, fontsize=11, height_per_panel=260,
+    )
+
+
+def epd_bkg_multi_figure(backgrounds, particle):
+    """One background curve per sensor in one figure; backgrounds:
+    {sensor: (bkg, bkg_std, energies)}."""
+    fig = None
+    for s, (bkg, bkg_std, energies) in backgrounds.items():
+        f = epd_bkg_figure(bkg, bkg_std, energies, particle)
+        f.update_traces(name=f"EPD-{s.upper()}", showlegend=True)
+        fig = f if fig is None else fig.add_traces(f.data)
+    return fig
+
+
 if __name__ == "__main__":
+    assert epd_default_channels({"Electron_Bins_Low_Energy": range(34)}, "Electron") == [2, 6, 14, 18, 26]
+    assert epd_default_channels({"Electron_Bins_Low_Energy": range(4)}, "Electron") == [0, 1, 2, 3]
     # overlap rule: STEP e 4-60 keV vs EPT e 30-500 keV, HET from 450 keV
     bins = {
         "step": ([0.004, 0.01, 0.02, 0.04], [0.006, 0.01, 0.02, 0.02]),

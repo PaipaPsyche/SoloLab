@@ -375,6 +375,33 @@ def title_with_sources(title, prefix):
     )
 
 
+def epd_plot_data(sid, epd_prefs):
+    """Loaded EPD sensors picked in Plot Preferences, for the plot pages:
+    (epd_meta, {sensor: (final df, energies)}, {sensor: light-curve channels}).
+    No pick = every loaded sensor. Pre-multi-sensor prefs keep a plain channel
+    list, which applies to the first sensor."""
+    from sololab.dash_app import plotting
+    from sololab.dash_app.constants import epd_key
+    from sololab.dash_app.session_store import session_store
+
+    meta = session_store.get(sid, "epd_meta") or {}
+    if not meta:
+        return meta, {}, {}
+    particle = meta.get("particle", "Electron")
+    loaded = list(meta.get("sensors") or [meta.get("sensor", "ept")])
+    picked = [s for s in loaded if s in (epd_prefs.get("sensors") or loaded)] or loaded
+    final = "electrons_final" if particle == "Electron" else "protons_final"
+    data = {s: (session_store.get(sid, epd_key(s, final)), session_store.get(sid, epd_key(s, "energies"))) for s in picked}
+    chosen = epd_prefs.get("selected_channels") or {}
+    if isinstance(chosen, list):
+        chosen = {loaded[0]: chosen}
+    channels = {}
+    for s, (_, energies) in data.items():
+        n = len(energies[f"{particle}_Bins_Low_Energy"])
+        channels[s] = [c for c in chosen.get(s) or [] if c < n] or plotting.epd_default_channels(energies, particle)
+    return meta, data, channels
+
+
 def sources_list(sid, status):
     from sololab.dash_app.session_store import session_store
 

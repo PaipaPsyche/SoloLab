@@ -25,7 +25,6 @@ from sololab.dash_app.constants import (
     EPD_PARTICLE_OPTIONS,
     EPD_POLL_DEFAULT,
     EPD_POLL_OPTIONS,
-    EPD_PREVIEW_CHANNELS,
     EPD_RESAMPLE_DEFAULT,
     EPD_RESAMPLE_OPTIONS,
     EPD_SENSOR_HELP,
@@ -284,40 +283,12 @@ def _raw(sid, particle):
     return {s: (session_store.get(sid, epd_key(s, name)), session_store.get(sid, epd_key(s, "energies"))) for s in _downloaded(sid)}
 
 
-def _preview_channels(energies, particle):
-    """EPD_PREVIEW_CHANNELS that exist in this sensor; all of them for a sensor
-    with only a few bins (HET electrons: 4)."""
-    n = len(energies[f"{particle}_Bins_Low_Energy"])
-    ch = [c for c in EPD_PREVIEW_CHANNELS if c < n]
-    return ch if len(ch) >= 3 else list(range(n))
-
-
-def _preview_figure(data, particle, resample, date_range):
-    """One sensor: the flux time-profile figure as before. Several: one
-    time-profile panel per sensor (same figure Auto Plot draws)."""
-    if len(data) == 1:
-        (s, (df, energies)), = data.items()
-        return plotting.epd_flux_figure(
-            df, energies, particle=particle, channels=EPD_PREVIEW_CHANNELS, date_range=date_range, resample=resample, sensor=s,
-        )
-    return plotting.quicklook_plot_plotly(
-        epd_sensors=data, display=("epd",), date_range=date_range, exact_date_range=True, epd_mode="curve",
-        epd_particle=particle, epd_resample=resample, epd_channels={s: _preview_channels(en, particle) for s, (_, en) in data.items()},
-        fontsize=11, height_per_panel=260,
-    )
-
-
 def _bkg_figure(sid, particle):
     """One background curve per downloaded sensor, in one figure."""
-    fig = None
-    for s in _downloaded(sid):
-        bkg = session_store.get(sid, epd_key(s, "background"))
-        if bkg is None:
-            continue
-        f = plotting.epd_bkg_figure(bkg, session_store.get(sid, epd_key(s, "background_std")), session_store.get(sid, epd_key(s, "energies")), particle)
-        f.update_traces(name=f"EPD-{s.upper()}", showlegend=True)
-        fig = f if fig is None else fig.add_traces(f.data)
-    return fig
+    return plotting.epd_bkg_multi_figure({
+        s: (session_store.get(sid, epd_key(s, "background")), session_store.get(sid, epd_key(s, "background_std")), session_store.get(sid, epd_key(s, "energies")))
+        for s in _downloaded(sid) if session_store.has(sid, epd_key(s, "background"))
+    }, particle)
 
 
 @callback(
@@ -349,7 +320,7 @@ def epd_preview(n_clicks, particle, resample, date_str, sid):
     try:
         day = datetime.strptime(date_str, "%Y-%m-%d")
         date_range = (day.replace(hour=0, minute=0, second=0), day.replace(hour=23, minute=59, second=59))
-        fig = _preview_figure(_raw(sid, particle), particle, resample, date_range)
+        fig = plotting.epd_preview_figure(_raw(sid, particle), particle, resample, date_range)
         return fig, format_dt_input(date_range[0]), format_dt_input(date_range[1]), {"display": "block"}, "", "success", False
     except Exception as exc:  # noqa: BLE001
         logger.exception("Unhandled error in callback")
@@ -383,7 +354,7 @@ def epd_preview_with_bkg(n_clicks, particle, resample, bkg_start, bkg_end, poll,
             session_store.set(sid, epd_key(s, "background_std"), bkg_std)
             subtracted[s] = (df_sub, energies)
         t = [d.index for d, _ in subtracted.values()]
-        fig = _preview_figure(subtracted, particle, resample, (min(x.min() for x in t), max(x.max() for x in t)))
+        fig = plotting.epd_preview_figure(subtracted, particle, resample, (min(x.min() for x in t), max(x.max() for x in t)))
         where = {} if len(subtracted) == 1 else dict(row="all", col=1)
         fig.add_vline(x=start, line_color="red", **where)
         fig.add_vline(x=end, line_color="red", **where)

@@ -20,9 +20,9 @@ from dash import ALL, Input, Output, State, callback, dcc, html
 from dash.exceptions import PreventUpdate
 
 from sololab.dash_app import plotting
-from sololab.dash_app.constants import DEFAULT_PLOT_PREFS, INSTRUMENT_ORDER, epd_key, rpw_key
+from sololab.dash_app.constants import DEFAULT_PLOT_PREFS, INSTRUMENT_ORDER, rpw_key
 from sololab.dash_app.session_store import session_store
-from sololab.dash_app.utils import format_dt_input, order_rows, parse_dt_input, register_sources_modal, title_with_sources
+from sololab.dash_app.utils import epd_plot_data, format_dt_input, order_rows, parse_dt_input, register_sources_modal, title_with_sources
 
 logger = logging.getLogger(__name__)
 
@@ -309,21 +309,14 @@ def render_combined_plot(n_clicks, display, date_range_enabled, date_start, date
         hfr_psd = session_store.get(sid, rpw_key("hfr", "psd_final")) if "hfr" in display else None
         tnr_psd = session_store.get(sid, rpw_key("tnr", "psd_final")) if "tnr" in display else None
 
-        epd_data, epd_energies, epd_particle, epd_resample, epd_meta = None, None, "Electron", None, {}
-        if "epd" in display:
-            epd_meta = session_store.get(sid, "epd_meta") or {}
-            epd_particle = epd_meta.get("particle", "Electron")
-            epd_resample = epd_meta.get("resample")
-            epd_s = epd_meta.get("sensor", "ept")
-            epd_data = session_store.get(sid, epd_key(epd_s, "electrons_final" if epd_particle == "Electron" else "protons_final"))
-            epd_energies = session_store.get(sid, epd_key(epd_s, "energies"))
+        epd_meta, epd_sensors, epd_channels = epd_plot_data(sid, epd_p) if "epd" in display else ({}, {}, {})
 
         fig = plotting.quicklook_plot_plotly(
             stix_counts=stix_counts,
             hfr_psd=hfr_psd,
             tnr_psd=tnr_psd,
-            epd_data=epd_data,
-            epd_energies=epd_energies,
+            epd_sensors=epd_sensors or None,
+            epd_overlap=epd_p.get("overlap", "step"),
             display=display,
             date_range=date_range,
             stix_energy_range=stix_energy_range,
@@ -341,13 +334,12 @@ def render_combined_plot(n_clicks, display, date_range_enabled, date_start, date
             rpw_units="wmhz",
             rpw_invert_yaxis=rpw_p.get("invert_y", True),
             rpw_smoothing_points=rpw_p.get("smoothing_points", 1),
-            epd_channels=epd_p.get("selected_channels") or [2, 6, 14, 18, 26],
-            epd_particle=epd_particle,
+            epd_channels=epd_channels,
+            epd_particle=epd_meta.get("particle", "Electron"),
             epd_round_label=True,
-            epd_resample=epd_resample,
+            epd_resample=epd_meta.get("resample"),
             epd_mode=type_map.get(epd_p.get("type", "time profiles"), "curve"),
             epd_inverse_speed=epd_p.get("inverse_speed", False),
-            epd_sensor=epd_meta.get("sensor", "ept"),
             fontsize=fontsize or 6,
             linewidth=linewidth or 1.5,
         )

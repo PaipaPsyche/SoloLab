@@ -49,7 +49,6 @@ STIX_IMAGING_ALGORITHM_DEFAULT = "backprojection"
 # Fixed preview channels/frequencies used by the import-dialog "Plot Preview"
 # buttons (independent of the Plot Preferences selections) - matches the
 # hardcoded values in the original PyQt5 dialogs.
-EPD_PREVIEW_CHANNELS = [2, 6, 14, 18, 26]
 RPW_HFR_PREVIEW_FREQS = [500, 3500, 13000]
 RPW_TNR_PREVIEW_FREQS = [50, 100, 400]
 
@@ -85,7 +84,9 @@ DEFAULT_PLOT_PREFS = {
         "type": "time profiles",
         "logy": False,
         "inverse_speed": False,
-        "selected_channels": [2, 6, 14, 18, 26],
+        "selected_channels": {},  # {sensor: [bins]}; empty = plotting.epd_default_channels
+        "sensors": [],  # empty = every loaded sensor
+        "overlap": "step",
     },
     "combined": {
         "display_instruments": [],

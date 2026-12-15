@@ -17,7 +17,9 @@ from dash.exceptions import PreventUpdate
 
 from sololab.dash_app import plotting
 from sololab.dash_app.constants import (
+    EPD_OVERLAP_OPTIONS,
     EPD_PARTICLE_OPTIONS,
+    EPD_SENSOR_OPTIONS,
     epd_key,
     PLOT_TYPE_OPTIONS,
     RPW_HFR_PREVIEW_FREQS,
@@ -27,6 +29,7 @@ from sololab.dash_app.constants import (
 )
 from sololab.dash_app.session_store import session_store
 from sololab.dash_app.utils import (
+    epd_plot_data,
     make_list_editor_modal,
     register_list_editor_add_row_callback,
     register_sources_modal,
@@ -193,6 +196,9 @@ def _epd_tab():
     return dbc.Card(
         dbc.CardBody(
             [
+                html.Label("Sensors"),
+                dbc.Checklist(id="epd-prefs-sensors", options=[], value=[], inline=True),
+                html.Div("Only the sensors loaded in Import EPD are listed.", className="small text-muted mb-2"),
                 html.Label("Plot type"),
                 dcc.Dropdown(
                     id="epd-plot-type",
@@ -204,6 +210,15 @@ def _epd_tab():
                 html.Div(
                     dbc.Checkbox(id="epd-prefs-inverse-speed", label="Inverse speed (c/v on the y axis)", value=False),
                     id="epd-inverse-speed-row",
+                    style={"display": "none"},
+                    className="mb-2",
+                ),
+                html.Div(
+                    [
+                        html.Label("Overlapping energy ranges"),
+                        dcc.Dropdown(id="epd-prefs-overlap", options=EPD_OVERLAP_OPTIONS, value="step", clearable=False),
+                    ],
+                    id="epd-prefs-overlap-row",
                     style={"display": "none"},
                     className="mb-2",
                 ),
@@ -238,6 +253,9 @@ def _rpw_frequencies_modal():
     )
 
 
+_EPD3 = ("step", "ept", "het")
+
+
 def _epd_channels_modal():
     """Unlike the STIX/RPW list-editor modals (typed-in numeric values), EPD
     channels are a fixed, small set defined by the instrument - a multi-
@@ -246,7 +264,16 @@ def _epd_channels_modal():
     return dbc.Modal(
         [
             dbc.ModalHeader(dbc.ModalTitle("EPD Energy Channels")),
-            dbc.ModalBody(dcc.Dropdown(id="epd-channels-dropdown", options=[], value=[], multi=True)),
+            dbc.ModalBody(
+                [
+                    html.Div(
+                        [html.Label(f"EPD-{s.upper()}"), dcc.Dropdown(id=f"epd-channels-dropdown-{s}", options=[], value=[], multi=True)],
+                        id=f"epd-channels-row-{s}",
+                        className="mb-2",
+                    )
+                    for s in ("step", "ept", "het")
+                ]
+            ),
             dbc.ModalFooter(dbc.Button("Done", id="epd-channels-done-btn", color="primary")),
         ],
         id="epd-channels-modal",
@@ -399,22 +426,49 @@ def sync_rpw_prefs(plot_type, logy_f, logy_i, logy_fo, logy_io, logz, invert_y, 
 
 
 @callback(
+    Output("epd-prefs-sensors", "options"),
+    Output("epd-prefs-sensors", "value"),
+    Input("instrument-status-store", "data"),
+    State("plot-prefs-store", "data"),
+)
+def epd_prefs_sensor_options(status, prefs):
+    """Tick boxes for the loaded sensors only; keep the user's pick of them
+    (none picked = all)."""
+    epd = (status or {}).get("epd", {})
+    loaded = list(epd.get("sensors") or ([epd["sensor"]] if epd.get("sensor") else []))
+    options = [o for o in EPD_SENSOR_OPTIONS if o["value"] in loaded]
+    picked = [s for s in ((prefs or {}).get("epd", {}).get("sensors") or []) if s in loaded]
+    return options, picked or loaded
+
+
+@callback(
     Output("plot-prefs-store", "data", allow_duplicate=True),
     Input("epd-plot-type", "value"),
     Input("epd-prefs-logy", "value"),
     Input("epd-prefs-inverse-speed", "value"),
+    Input("epd-prefs-sensors", "value"),
+    Input("epd-prefs-overlap", "value"),
     State("plot-prefs-store", "data"),
     prevent_initial_call=True,
 )
-def sync_epd_prefs(plot_type, logy, inverse_speed, prefs):
+def sync_epd_prefs(plot_type, logy, inverse_speed, sensors, overlap, prefs):
     prefs = dict(prefs or {})
-    prefs["epd"] = {**prefs.get("epd", {}), "type": plot_type, "logy": bool(logy), "inverse_speed": bool(inverse_speed)}
+    prefs["epd"] = {
+        **prefs.get("epd", {}), "type": plot_type, "logy": bool(logy), "inverse_speed": bool(inverse_speed),
+        "sensors": sensors or [], "overlap": overlap,
+    }
     return prefs
 
 
-@callback(Output("epd-inverse-speed-row", "style"), Input("epd-plot-type", "value"))
-def toggle_epd_inverse_speed(plot_type):
-    return _visibility(plot_type, _SPEC)[0]
+@callback(
+    Output("epd-inverse-speed-row", "style"),
+    Output("epd-prefs-overlap-row", "style"),
+    Input("epd-plot-type", "value"),
+    Input("epd-prefs-sensors", "value"),
+)
+def toggle_epd_inverse_speed(plot_type, sensors):
+    spec = _visibility(plot_type, _SPEC)[0]
+    return spec, spec if len(sensors or []) > 1 else {"display": "none"}
 
 
 # --- editable-list modals: open (populate) / done (persist) --------------------------
@@ -497,45 +551,47 @@ def close_rpw_frequencies(n_clicks, rows, prefs):
 
 @callback(
     Output("epd-channels-modal", "is_open", allow_duplicate=True),
-    Output("epd-channels-dropdown", "options"),
-    Output("epd-channels-dropdown", "value"),
+    *[Output(f"epd-channels-{k}-{s}", p) for s in _EPD3 for k, p in (("row", "style"), ("dropdown", "options"), ("dropdown", "value"))],
     Input("epd-select-channels-btn", "n_clicks"),
     State("plot-prefs-store", "data"),
     State("session-id", "data"),
     prevent_initial_call=True,
 )
 def open_epd_channels(n_clicks, prefs, sid):
+    """One channel list per loaded sensor, labelled by energy range."""
     if not n_clicks:
         raise PreventUpdate
-    channels = (prefs or {}).get("epd", {}).get("selected_channels", [])
-    meta = session_store.get(sid, "epd_meta") or {}
+    epd_p = dict((prefs or {}).get("epd", {}), sensors=[])  # list every loaded sensor, not only the picked ones
+    meta, data, channels = epd_plot_data(sid, epd_p)
     particle = meta.get("particle", "Electron")
-    energies = session_store.get(sid, epd_key(meta.get("sensor", "ept"), "energies"))
-
-    options = []
-    if energies is not None:
-        low = energies[f"{particle}_Bins_Low_Energy"]
-        width = energies[f"{particle}_Bins_Width"]
-        for c in range(len(low)):
-            low_kev, high_kev = low[c] * 1000, (low[c] + width[c]) * 1000
-            options.append({"label": f"{low_kev:.2f} - {high_kev:.2f} keV", "value": c})
-
-    return True, options, channels
+    out = [True]
+    for s in _EPD3:
+        if s not in data:
+            out += [{"display": "none"}, [], []]
+            continue
+        energies = data[s][1]
+        low, width = energies[f"{particle}_Bins_Low_Energy"], energies[f"{particle}_Bins_Width"]
+        options = [{"label": f"{low[c] * 1000:.2f} - {(low[c] + width[c]) * 1000:.2f} keV", "value": c} for c in range(len(low))]
+        out += [{"display": "block"}, options, channels[s]]
+    return tuple(out)
 
 
 @callback(
     Output("epd-channels-modal", "is_open", allow_duplicate=True),
     Output("plot-prefs-store", "data", allow_duplicate=True),
     Input("epd-channels-done-btn", "n_clicks"),
-    State("epd-channels-dropdown", "value"),
+    *[State(f"epd-channels-dropdown-{s}", "value") for s in _EPD3],
+    *[State(f"epd-channels-dropdown-{s}", "options") for s in _EPD3],
     State("plot-prefs-store", "data"),
     prevent_initial_call=True,
 )
-def close_epd_channels(n_clicks, channels, prefs):
+def close_epd_channels(n_clicks, *args):
     if not n_clicks:
         raise PreventUpdate
+    values, options, prefs = args[:3], args[3:6], args[6]
     prefs = dict(prefs or {})
-    prefs["epd"] = {**prefs.get("epd", {}), "selected_channels": sorted(channels or [])}
+    picked = {s: sorted(v or []) for s, v, o in zip(_EPD3, values, options) if o}  # only sensors shown in the modal
+    prefs["epd"] = {**prefs.get("epd", {}), "selected_channels": picked}
     return False, prefs
 
 
@@ -687,28 +743,17 @@ def epd_prefs_preview(n_clicks, prefs, sid):
     if not n_clicks:
         raise PreventUpdate
     try:
-        meta = session_store.get(sid, "epd_meta")
+        epd_p = (prefs or {}).get("epd", {})
+        meta, data, channels = epd_plot_data(sid, epd_p)
         if not meta:
             raise ValueError("No EPD data loaded. Import EPD data first.")
-        particle = meta["particle"]
-        sensor = meta.get("sensor", "ept")
-        epd_data = session_store.get(sid, epd_key(sensor, "electrons_final" if particle == "Electron" else "protons_final"))
-        energies = session_store.get(sid, epd_key(sensor, "energies"))
-        channels = (prefs or {}).get("epd", {}).get("selected_channels") or [2, 6, 14, 18, 26]
-
         day = datetime.strptime(meta["date"], "%Y-%m-%d")
         date_range = (day.replace(hour=0, minute=0, second=0), day.replace(hour=23, minute=59, second=59))
-        epd_p = (prefs or {}).get("epd", {})
-        if epd_p.get("type", "time profiles") == "spectrogram":
-            fig = plotting.epd_spectrogram_figure(
-                epd_data, energies, particle=particle, date_range=date_range, resample=meta.get("resample"),
-                inverse_speed=epd_p.get("inverse_speed", False), sensor=sensor,
-            )
-        else:
-            fig = plotting.epd_flux_figure(
-                epd_data, energies, particle=particle, channels=channels, date_range=date_range, resample=meta.get("resample"),
-                sensor=sensor,
-            )
+        fig = plotting.epd_preview_figure(
+            data, meta["particle"], meta.get("resample"), date_range, channels=channels,
+            spectrogram=epd_p.get("type", "time profiles") == "spectrogram",
+            inverse_speed=epd_p.get("inverse_speed", False), overlap=epd_p.get("overlap", "step"),
+        )
         return fig, "", "success", False
     except Exception as exc:  # noqa: BLE001
         logger.exception("Unhandled error in callback")
@@ -721,22 +766,22 @@ def epd_prefs_preview(n_clicks, prefs, sid):
     Output("plotprefs-alert", "color", allow_duplicate=True),
     Output("plotprefs-alert", "is_open", allow_duplicate=True),
     Input("epd-prefs-bkg-btn", "n_clicks"),
+    State("plot-prefs-store", "data"),
     State("session-id", "data"),
     prevent_initial_call=True,
 )
-def epd_prefs_bkg_preview(n_clicks, sid):
+def epd_prefs_bkg_preview(n_clicks, prefs, sid):
     if not n_clicks:
         raise PreventUpdate
     try:
         meta = session_store.get(sid, "epd_meta")
         if not meta or not meta.get("bkg_enabled"):
             raise ValueError("No EPD background subtraction loaded. Enable it in Import EPD and Load first.")
-        particle = meta["particle"]
-        sensor = meta.get("sensor", "ept")
-        bkg = session_store.get(sid, epd_key(sensor, "background"))
-        bkg_std = session_store.get(sid, epd_key(sensor, "background_std"))
-        energies = session_store.get(sid, epd_key(sensor, "energies"))
-        fig = plotting.epd_bkg_figure(bkg, bkg_std, energies, particle)
+        _, data, _ = epd_plot_data(sid, (prefs or {}).get("epd", {}))
+        fig = plotting.epd_bkg_multi_figure({
+            s: (session_store.get(sid, epd_key(s, "background")), session_store.get(sid, epd_key(s, "background_std")), energies)
+            for s, (_, energies) in data.items()
+        }, meta["particle"])
         return fig, "", "success", False
     except Exception as exc:  # noqa: BLE001
         logger.exception("Unhandled error in callback")
