@@ -90,26 +90,21 @@ def _layout():
                                     display_format="YYYY-MM-DD",
                                     className="d-block mb-2",
                                 ),
-                                html.Label("Sensor"),
-                                dcc.Dropdown(
-                                    id="epd-sensor",
-                                    options=EPD_SENSOR_OPTIONS,
-                                    value="step",
-                                    clearable=False,
-                                ),
+                                html.Label("Sensors"),
+                                dbc.Checklist(id="epd-sensors", options=EPD_SENSOR_OPTIONS, value=["step"], inline=True),
                                 html.Div(EPD_SENSOR_HELP, className="small text-muted mb-2"),
-                                html.Div(
+                                dbc.Row(
                                     [
-                                        html.Label("Viewing direction"),
-                                        dcc.Dropdown(
-                                            id="epd-viewing",
-                                            options=EPD_VIEWING_OPTIONS,
-                                            value="sun",
-                                            clearable=False,
-                                            className="mb-2",
-                                        ),
+                                        dbc.Col(
+                                            [
+                                                html.Label(f"{s.upper()} viewing"),
+                                                dcc.Dropdown(id=f"epd-viewing-{s}", options=EPD_VIEWING_OPTIONS, value="sun", clearable=False),
+                                            ],
+                                            id=f"epd-viewing-{s}-col",
+                                        )
+                                        for s in ("ept", "het")  # STEP has a single telescope
                                     ],
-                                    id="epd-viewing-row",
+                                    className="g-2 mb-2",
                                 ),
                                 html.Label("Particle type"),
                                 dcc.Dropdown(
@@ -220,6 +215,7 @@ def _layout():
 )
 
 
+
 @callback(
     Output("epd-preview-btn", "disabled"),
     Output("epd-preview-bkg-btn", "disabled"),
@@ -229,37 +225,99 @@ def _layout():
     Output("epd-alert", "is_open"),
     Input("epd-download-btn", "n_clicks"),
     State("epd-date", "date"),
-    State("epd-sensor", "value"),
-    State("epd-viewing", "value"),
+    State("epd-sensors", "value"),
+    State("epd-viewing-ept", "value"),
+    State("epd-viewing-het", "value"),
     State("session-id", "data"),
     prevent_initial_call=True,
 )
-def epd_download(n_clicks, date_str, sensor, viewing, sid):
+def epd_download(n_clicks, date_str, sensors, viewing_ept, viewing_het, sid):
     if not n_clicks:
         raise PreventUpdate
-    try:
-        df_protons, df_electrons, energies = load_epd(sensor, viewing, date_str, date_str, EPD_CACHE_DIR)
-        session_store.set(sid, epd_key(sensor, "protons_df"), df_protons)
-        session_store.set(sid, epd_key(sensor, "electrons_df"), df_electrons)
-        session_store.set(sid, epd_key(sensor, "energies"), energies)
-        # what was downloaded, so LOAD/preview label it right even if the dropdowns change afterwards
-        session_store.set(sid, "epd_download_info", {"sensor": sensor, "viewing": viewing})
-        msg = f"EPD-{sensor.upper()} data downloaded for {date_str}."
-        if sensor == "step":
-            return False, False, False, f"{msg} {step_electron_note(df_electrons)}", "warning", True
-        return False, False, False, msg, "success", True
-    except Exception as exc:  # noqa: BLE001
-        logger.exception("Unhandled error in callback")
-        return True, True, True, str(exc), "danger", True
+    viewing = {"step": "sun", "ept": viewing_ept or "sun", "het": viewing_het or "sun"}
+    # STEP, EPT, HET order whatever order they were ticked in; the first is epd_meta["sensor"]
+    wanted = [o["value"] for o in EPD_SENSOR_OPTIONS if o["value"] in (sensors or [])]
+    if not wanted:
+        return True, True, True, "Select at least one sensor.", "warning", True
+    got, notes, errors = {}, [], []
+    for s in wanted:
+        try:
+            df_protons, df_electrons, energies = load_epd(s, viewing[s], date_str, date_str, EPD_CACHE_DIR)
+        except Exception as exc:  # noqa: BLE001 - one sensor failing shouldn't drop the others
+            logger.exception("EPD-%s download failed", s)
+            errors.append(f"EPD-{s.upper()}: {exc}")
+            continue
+        session_store.set(sid, epd_key(s, "protons_df"), df_protons)
+        session_store.set(sid, epd_key(s, "electrons_df"), df_electrons)
+        session_store.set(sid, epd_key(s, "energies"), energies)
+        got[s] = {"viewing": viewing[s]}
+        if s == "step":
+            notes.append(step_electron_note(df_electrons, suggest_ept="ept" not in wanted))
+    if not got:
+        return True, True, True, " | ".join(errors), "danger", True
+    # what was downloaded, so LOAD/preview label it right even if the controls change afterwards
+    first = next(iter(got))
+    session_store.set(sid, "epd_download_info", {"sensor": first, "viewing": got[first]["viewing"], "sensors": got})
+    msg = " ".join([f"{', '.join('EPD-' + s.upper() for s in got)} data downloaded for {date_str}.", *notes, *(["Failed - " + " | ".join(errors)] if errors else [])])
+    return False, False, False, msg, "warning" if notes or errors else "success", True
 
 
-@callback(Output("epd-viewing-row", "style"), Input("epd-sensor", "value"))
-def toggle_epd_viewing(sensor):
-    return {"display": "none"} if sensor == "step" else {"display": "block"}
+@callback(
+    Output("epd-viewing-ept-col", "style"),
+    Output("epd-viewing-het-col", "style"),
+    Input("epd-sensors", "value"),
+)
+def toggle_epd_viewing(sensors):
+    return tuple({"display": "block"} if s in (sensors or []) else {"display": "none"} for s in ("ept", "het"))
 
 
-def _epd_sensor(sid):
-    return (session_store.get(sid, "epd_download_info") or {}).get("sensor", "ept")
+def _downloaded(sid):
+    """{sensor: {"viewing": ...}} of the last download (a pre-multi-sensor
+    session only has "sensor"/"viewing")."""
+    info = session_store.get(sid, "epd_download_info") or {}
+    return info.get("sensors") or ({info["sensor"]: {"viewing": info.get("viewing", "sun")}} if info.get("sensor") else {})
+
+
+def _raw(sid, particle):
+    """{sensor: (downloaded df of this particle, energies)}."""
+    name = "electrons_df" if particle == "Electron" else "protons_df"
+    return {s: (session_store.get(sid, epd_key(s, name)), session_store.get(sid, epd_key(s, "energies"))) for s in _downloaded(sid)}
+
+
+def _preview_channels(energies, particle):
+    """EPD_PREVIEW_CHANNELS that exist in this sensor; all of them for a sensor
+    with only a few bins (HET electrons: 4)."""
+    n = len(energies[f"{particle}_Bins_Low_Energy"])
+    ch = [c for c in EPD_PREVIEW_CHANNELS if c < n]
+    return ch if len(ch) >= 3 else list(range(n))
+
+
+def _preview_figure(data, particle, resample, date_range):
+    """One sensor: the flux time-profile figure as before. Several: one
+    time-profile panel per sensor (same figure Auto Plot draws)."""
+    if len(data) == 1:
+        (s, (df, energies)), = data.items()
+        return plotting.epd_flux_figure(
+            df, energies, particle=particle, channels=EPD_PREVIEW_CHANNELS, date_range=date_range, resample=resample, sensor=s,
+        )
+    return plotting.quicklook_plot_plotly(
+        epd_sensors=data, display=("epd",), date_range=date_range, exact_date_range=True, epd_mode="curve",
+        epd_particle=particle, epd_resample=resample, epd_channels={s: _preview_channels(en, particle) for s, (_, en) in data.items()},
+        fontsize=11, height_per_panel=260,
+    )
+
+
+def _bkg_figure(sid, particle):
+    """One background curve per downloaded sensor, in one figure."""
+    fig = None
+    for s in _downloaded(sid):
+        bkg = session_store.get(sid, epd_key(s, "background"))
+        if bkg is None:
+            continue
+        f = plotting.epd_bkg_figure(bkg, session_store.get(sid, epd_key(s, "background_std")), session_store.get(sid, epd_key(s, "energies")), particle)
+        f.update_traces(name=f"EPD-{s.upper()}", showlegend=True)
+        fig = f if fig is None else fig.add_traces(f.data)
+    return fig
 
 
 @callback(
@@ -289,29 +347,13 @@ def epd_preview(n_clicks, particle, resample, date_str, sid):
     if not n_clicks:
         raise PreventUpdate
     try:
-        epd_data = _epd_selected_df(sid, particle)
-        energies = session_store.get(sid, epd_key(_epd_sensor(sid), "energies"))
-
         day = datetime.strptime(date_str, "%Y-%m-%d")
         date_range = (day.replace(hour=0, minute=0, second=0), day.replace(hour=23, minute=59, second=59))
-
-        fig = plotting.epd_flux_figure(
-            epd_data,
-            energies,
-            particle=particle,
-            channels=EPD_PREVIEW_CHANNELS,
-            date_range=date_range,
-            resample=resample,
-            sensor=_epd_sensor(sid),
-        )
+        fig = _preview_figure(_raw(sid, particle), particle, resample, date_range)
         return fig, format_dt_input(date_range[0]), format_dt_input(date_range[1]), {"display": "block"}, "", "success", False
     except Exception as exc:  # noqa: BLE001
         logger.exception("Unhandled error in callback")
         return dash.no_update, dash.no_update, dash.no_update, dash.no_update, str(exc), "danger", True
-
-
-def _epd_selected_df(sid, particle):
-    return session_store.get(sid, epd_key(_epd_sensor(sid), "electrons_df" if particle == "Electron" else "protons_df"))
 
 
 @callback(
@@ -333,20 +375,18 @@ def epd_preview_with_bkg(n_clicks, particle, resample, bkg_start, bkg_end, poll,
     if not n_clicks:
         raise PreventUpdate
     try:
-        df = _epd_selected_df(sid, particle)
-        sensor = _epd_sensor(sid)
-        energies = session_store.get(sid, epd_key(sensor, "energies"))
         start, end = parse_dt_input(bkg_start), parse_dt_input(bkg_end)
-        df_sub, bkg, bkg_std = _epd_bkg_subtract(df, particle, start, end, poll)
-        session_store.set(sid, epd_key(sensor, "background"), bkg)
-        session_store.set(sid, epd_key(sensor, "background_std"), bkg_std)
-
-        fig = plotting.epd_flux_figure(
-            df_sub, energies, particle=particle, channels=EPD_PREVIEW_CHANNELS,
-            date_range=(df.index.min(), df.index.max()), resample=resample, sensor=_epd_sensor(sid),
-        )
-        fig.add_vline(x=start, line_color="red")
-        fig.add_vline(x=end, line_color="red")
+        subtracted = {}
+        for s, (df, energies) in _raw(sid, particle).items():  # one window for all sensors, each its own background
+            df_sub, bkg, bkg_std = _epd_bkg_subtract(df, particle, start, end, poll)
+            session_store.set(sid, epd_key(s, "background"), bkg)
+            session_store.set(sid, epd_key(s, "background_std"), bkg_std)
+            subtracted[s] = (df_sub, energies)
+        t = [d.index for d, _ in subtracted.values()]
+        fig = _preview_figure(subtracted, particle, resample, (min(x.min() for x in t), max(x.max() for x in t)))
+        where = {} if len(subtracted) == 1 else dict(row="all", col=1)
+        fig.add_vline(x=start, line_color="red", **where)
+        fig.add_vline(x=end, line_color="red", **where)
         return fig, False, "", "success", False
     except Exception as exc:  # noqa: BLE001
         logger.exception("Unhandled error in callback")
@@ -364,11 +404,7 @@ def epd_preview_with_bkg(n_clicks, particle, resample, bkg_start, bkg_end, poll,
 def epd_plot_background(n_clicks, particle, sid):
     if not n_clicks:
         raise PreventUpdate
-    sensor = _epd_sensor(sid)
-    bkg = session_store.get(sid, epd_key(sensor, "background"))
-    bkg_std = session_store.get(sid, epd_key(sensor, "background_std"))
-    energies = session_store.get(sid, epd_key(sensor, "energies"))
-    return plotting.epd_bkg_figure(bkg, bkg_std, energies, particle), True
+    return _bkg_figure(sid, particle), True
 
 
 @callback(
@@ -391,21 +427,21 @@ def epd_plot_background(n_clicks, particle, sid):
 def epd_load_click(n_clicks, date_str, particle, resample, bkg_enabled, bkg_start, bkg_end, poll, sid, status):
     if not n_clicks:
         raise PreventUpdate
-    info = session_store.get(sid, "epd_download_info")
-    if not info or not session_store.has(sid, epd_key(info["sensor"], "energies")):
+    sensors = _downloaded(sid)
+    if not sensors or not all(session_store.has(sid, epd_key(s, "energies")) for s in sensors):
         return dash.no_update, "Download EPD data first.", "danger", True
-    sensor = info["sensor"]
 
-    df = _epd_selected_df(sid, particle)
-    if bkg_enabled:
-        start, end = parse_dt_input(bkg_start), parse_dt_input(bkg_end)
-        df, bkg, bkg_std = _epd_bkg_subtract(df, particle, start, end, poll)
-        session_store.set(sid, epd_key(sensor, "background"), bkg)
-        session_store.set(sid, epd_key(sensor, "background_std"), bkg_std)
-
-    session_store.set(sid, epd_key(sensor, "electrons_final" if particle == "Electron" else "protons_final"), df)
-    info = {**info, "sensors": {sensor: {"viewing": info["viewing"]}}}
-    session_store.set(sid, "sources_epd", epd_sources(date_str, date_str, info["viewing"], info["sensor"]))
+    final = "electrons_final" if particle == "Electron" else "protons_final"
+    for s, (df, _) in _raw(sid, particle).items():
+        if bkg_enabled:
+            start, end = parse_dt_input(bkg_start), parse_dt_input(bkg_end)
+            df, bkg, bkg_std = _epd_bkg_subtract(df, particle, start, end, poll)
+            session_store.set(sid, epd_key(s, "background"), bkg)
+            session_store.set(sid, epd_key(s, "background_std"), bkg_std)
+        session_store.set(sid, epd_key(s, final), df)
+    first = next(iter(sensors))
+    info = {"sensor": first, "viewing": sensors[first]["viewing"], "sensors": sensors}
+    session_store.set(sid, "sources_epd", [src for s, v in sensors.items() for src in epd_sources(date_str, date_str, v["viewing"], s)])
     session_store.set(
         sid, "epd_meta",
         {"date": date_str, "particle": particle, "resample": resample, "bkg_enabled": bool(bkg_enabled), "bkg_poll_function": poll, **info},
@@ -414,4 +450,4 @@ def epd_load_click(n_clicks, date_str, particle, resample, bkg_enabled, bkg_star
     status["epd"] = {
         "loaded": True, "date": date_str, "particle": particle, "resample": resample, "bkg_enabled": bool(bkg_enabled), **info,
     }
-    return status, "EPD data loaded.", "success", True
+    return status, f"EPD data loaded ({', '.join(s.upper() for s in sensors)}).", "success", True
