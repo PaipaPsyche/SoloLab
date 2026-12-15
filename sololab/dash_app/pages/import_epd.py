@@ -33,7 +33,7 @@ from sololab.dash_app.constants import (
     EPD_VIEWING_OPTIONS,
 )
 from sololab.dash_app.session_store import session_store
-from sololab.dash_app.utils import epd_sources, format_dt_input, load_epd, parse_dt_input
+from sololab.dash_app.utils import epd_sources, format_dt_input, load_epd, parse_dt_input, step_electron_note
 from sololab.values import get_poll_func
 
 logger = logging.getLogger(__name__)
@@ -243,7 +243,10 @@ def epd_download(n_clicks, date_str, sensor, viewing, sid):
         session_store.set(sid, "epd_energies", energies)
         # what was downloaded, so LOAD/preview label it right even if the dropdowns change afterwards
         session_store.set(sid, "epd_download_info", {"sensor": sensor, "viewing": viewing})
-        return False, False, False, f"EPD-{sensor.upper()} data downloaded for {date_str}.", "success", True
+        msg = f"EPD-{sensor.upper()} data downloaded for {date_str}."
+        if sensor == "step":
+            return False, False, False, f"{msg} {step_electron_note(df_electrons)}", "warning", True
+        return False, False, False, msg, "success", True
     except Exception as exc:  # noqa: BLE001
         logger.exception("Unhandled error in callback")
         return True, True, True, str(exc), "danger", True

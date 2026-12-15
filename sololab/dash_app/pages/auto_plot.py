@@ -29,7 +29,7 @@ from sololab.dash_app.constants import (
     EPD_CACHE_DIR, EPD_PARTICLE_OPTIONS, EPD_PLOT_TYPE_OPTIONS, EPD_RESAMPLE_OPTIONS, EPD_SENSOR_HELP, EPD_SENSOR_OPTIONS, EPD_VIEWING_OPTIONS, rpw_key,
 )
 from sololab.dash_app.session_store import session_store
-from sololab.dash_app.utils import epd_sources, format_dt_input, load_epd, order_rows, register_sources_modal, rpw_source, stix_source, title_with_sources
+from sololab.dash_app.utils import epd_sources, format_dt_input, load_epd, order_rows, register_sources_modal, rpw_source, stix_source, step_electron_note, title_with_sources
 
 logger = logging.getLogger(__name__)
 
@@ -511,6 +511,8 @@ def auto_plot(n_clicks, date_str, time_str, window, selected, order, stix_ranges
         note = _gap_note(code, d, start, end)
         if note:
             notes.append(note)
+        if code == "epd" and epd_sensor == "step" and epd_particle == "Electron":
+            notes.append(step_electron_note(d[0].loc[_in_window(d[0].index, start, end)]))
 
     display = [c for c in (order or DEFAULT_ORDER) if c in data]
     status_out = status if status_changed else nu

@@ -88,9 +88,9 @@ def filter_nan(A, B):
 
 
 
-def geo_mean(iterable):
-    a = np.array(iterable)
-    return a.prod()**(1.0/len(a))
+def geo_mean(iterable, axis=None):
+    with np.errstate(divide="ignore"):  # a 0 gives log 0 = -inf -> geo mean 0, as the product would
+        return np.exp(np.nanmean(np.log(np.asarray(iterable, dtype=float)), axis=axis))
 
 
 def verbose_dts(timearr):
@@ -115,18 +115,20 @@ def verbose_dts(timearr):
 
 
 polling_functions =  {
-            'mean':np.mean,
+            # nan-aware: one NaN in a bkg window (e.g. EPD-STEP electrons, masked
+            # by calc_electrons) would otherwise blank the whole channel
+            'mean':np.nanmean,
             'geo_mean':geo_mean,
-            'median':np.median,
-            'min':np.min,
-            'max':np.max,
+            'median':np.nanmedian,
+            'min':np.nanmin,
+            'max':np.nanmax,
         }
 
 def get_poll_func(f):
     if(not f in polling_functions.keys() and f.startswith('P_')):
         p_value = float(f.split('_')[1])
         def percentile_poll(arr,axis=1):
-            return np.percentile(arr,p_value,axis=axis)
+            return np.nanpercentile(arr,p_value,axis=axis)
         return percentile_poll
 
     kk = list(polling_functions.keys())
