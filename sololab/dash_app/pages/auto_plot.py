@@ -50,6 +50,8 @@ MAX_WINDOW_MIN = 7 * 24 * 60
 AUTO_BKG_WINDOW = "5min"  # default / EPD minimum
 STIX_BKG_WINDOW = "1min"  # STIX is fast (0.5-20 s bins): short quiet gaps are enough
 RPW_BKG_WINDOW = "15min"  # wider: RPW bursts/drifts outlast 5 min, which biased the bkg high
+RPW_BKG_BAND_KHZ = (300, 3000)  # the RPW bkg window is the quietest one in this band (HFR + TNR)
+STIX_PIXEL_MAX_WINDOW = timedelta(hours=2)  # up to this long, prefer pixel files over spectrograms
 EPD_BKG_MIN_POINTS = 5  # EPD window = max(5 min, 5 resampled points)
 
 
@@ -108,9 +110,10 @@ def _controls():
             [
                 dbc.Checkbox(id="ap-auto-bkg", label="Auto-bkg", value=False, className="mt-2", **keep),
                 html.Div(
-                    "Moving median over every channel; the window whose channel medians have the smallest "
-                    "norm is the background for all channels "
-                    "(window: STIX 1 min, RPW 15 min, EPD max(5 min, 5 resampled points)).",
+                    "The background of each channel is its median in one quiet time window. "
+                    "RPW: one 15 min window shared by HFR and TNR, the quietest in 0.3-3 MHz. "
+                    "STIX (1 min) and EPD (5 min or 5 resampled points, per sensor): the window where "
+                    "all channels together are closest to their lowest level.",
                     className="small text-muted",
                 ),
                 html.Div(
@@ -125,15 +128,16 @@ def _controls():
                 html.Div(id="ap-order-rows"),
                 html.H6("STIX", className="mt-3"),
                 html.Div("Energy ranges [keV] (nearest bin edges are used)", className="small text-muted"),
+                html.Div("Windows up to 2 h use pixel files when they cover the whole window, otherwise spectrogram files.", className="small text-muted"),
                 dbc.Checklist(id="ap-stix-ranges", options=list(STIX_RANGES), value=STIX_RANGES_DEFAULT, inline=True, **keep),
                 html.Label("Smoothing points", className="mt-1"),
                 dbc.Input(id="ap-stix-smooth", type="number", min=1, max=200, step=1, value=1, size="sm", **keep),
                 html.H6("RPW", className="mt-3"),
-                dbc.Checkbox(id="ap-tnr-extend", label=f"Extend TNR below {TNR_MIN_KHZ} kHz", value=False, **keep),
+                dbc.Checkbox(id="ap-tnr-extend", label=f"Extend TNR below {TNR_MIN_KHZ} kHz", value=True, **keep),
                 dbc.Checkbox(id="ap-rpw-invert", label="Reverse spectrogram frequency axis", value=True, **keep),
                 html.H6("EPD", className="mt-3"),
                 html.Label("Sensors"),
-                dbc.Checklist(id="ap-epd-sensors", options=EPD_SENSOR_OPTIONS, value=["step"], inline=True, **keep),
+                dbc.Checklist(id="ap-epd-sensors", options=EPD_SENSOR_OPTIONS, value=["step", "ept", "het"], inline=True, **keep),
                 dbc.Row(
                     [
                         dbc.Col(
@@ -152,9 +156,9 @@ def _controls():
                     className="g-2",
                 ),
                 html.Label("Plot type", className="mt-1"),
-                dbc.Select(id="ap-epd-plot-type", options=EPD_PLOT_TYPE_OPTIONS, value="time profiles", size="sm", **keep),
+                dbc.Select(id="ap-epd-plot-type", options=EPD_PLOT_TYPE_OPTIONS, value="spectrogram", size="sm", **keep),
                 html.Div(
-                    dbc.Checkbox(id="ap-epd-inverse-speed", label="Inverse speed (c/v on the y axis)", value=False, **keep),
+                    dbc.Checkbox(id="ap-epd-inverse-speed", label="Inverse speed (c/v on the y axis)", value=True, **keep),
                     id="ap-epd-inverse-speed-row",
                     style={"display": "none"},
                     className="mt-1",
@@ -246,21 +250,99 @@ def latest_versions(results):
     return [r for _, r in best.values()]
 
 
-def _stix_fetch(start, end):
-    fmt = "%Y-%m-%dT%H:%M:%S"
-    results = stix_read.stix_query_science_files(start.strftime(fmt), end.strftime(fmt), "xray-spec")
-    if not results:  # no spectrogram files - fall back to L1 pixel data (flare periods only)
-        results = stix_read.stix_query_science_files(start.strftime(fmt), end.strftime(fmt), "xray-l1")
-    if not results:
-        raise FileNotFoundError("no STIX files on the Data Center for this window")
+def _full_detector(r):
+    """False for pixel requests read out from only some detectors (e.g. the
+    background detector alone), whose count rate is not the full-Sun one."""
+    return bin(int(r.get("detector_mask") or "0", 16)).count("1") >= 30
+
+
+def pick_pixel_files(results, start, end, kev, tol=timedelta(seconds=30)):
+    """Fewest pixel files that together cover [start, end] without gaps
+    (> tol), or [] if they can't. Only files with the full detector set and
+    an energy range containing kev = (low, high) count. When several files
+    reach the end of the window, the one with the finest time bins wins."""
+    files = []
+    for r in results:
+        e_low, e_high = (float(x) for x in r["energy_range_keV"])
+        if _full_detector(r) and e_low <= kev[0] and e_high >= kev[1]:
+            files.append((*(datetime.fromisoformat(x) for x in r["observation_time_range"]), float(r["time_bin"] or 0), r))
+    picked, cursor = [], start
+    while True:
+        here = [f for f in files if f[0] <= cursor + tol and f[1] > cursor]
+        if not here:
+            return []
+        done = [f for f in here if f[1] >= end - tol]
+        best = min(done, key=lambda f: f[2]) if done else max(here, key=lambda f: f[1])
+        picked.append(best[3])
+        if done:
+            return picked
+        cursor = best[1]
+
+
+def align_energy_bins(counts):
+    """Cut every counts dict down to the energy bins common to all, so that
+    stix_combine_counts (which joins by channel position) can't put one
+    file's 5-6 keV under another's 4-5 keV. Unchanged if nothing is common."""
+    def edges(c):
+        return [(float(e["e_low"]), float(np.nan_to_num(float(e["e_high"]), nan=np.inf))) for e in c["energy_bins"]]
+
+    all_edges = [edges(c) for c in counts]
+    common = set.intersection(*(set(e) for e in all_edges))
+    if not common or all(e == all_edges[0] for e in all_edges):
+        return counts
+    out = []
+    for c, e in zip(counts, all_edges):
+        i = [k for k, x in enumerate(e) if x in common]
+        out.append({**c, "energy_bins": c["energy_bins"][i], "mean_energy": np.asarray(c["mean_energy"])[i], "counts_per_sec": np.asarray(c["counts_per_sec"])[:, i]})
+    return out
+
+
+def _stix_join(files):
+    """Download + read these Data Center files -> (joined counts, sources)."""
     counts, sources = [], []
-    for r in latest_versions(results):
+    for r in files:
         path = stix_read.stix_download_file(r["file_id"], STIX_CACHE_DIR)
         counts.append(stix_read.stix_create_counts(path))
         sources.append(stix_source(os.path.basename(path), r["file_id"]))
-    joined = counts[0] if len(counts) == 1 else stix_read.stix_combine_counts(counts, force=True)
+    joined = counts[0] if len(counts) == 1 else stix_read.stix_combine_counts(align_energy_bins(counts), force=True)
     joined["time"] = np.asarray(joined["time"])
     return joined, sources
+
+
+def _stix_query(start, end, product):
+    fmt = "%Y-%m-%dT%H:%M:%S"
+    return latest_versions(stix_read.stix_query_science_files(start.strftime(fmt), end.strftime(fmt), product))
+
+
+def _stix_pixel_fetch(start, end, kev):
+    """(counts, sources) from pixel files if they fill the whole window, else
+    None - never an error, spectrogram files are the fallback."""
+    if end - start > STIX_PIXEL_MAX_WINDOW:
+        return None
+    try:
+        files = pick_pixel_files(_stix_query(start, end, "xray-cpd"), start, end, kev)
+        if not files:
+            return None
+        counts, sources = _stix_join(files)
+    except Exception:  # noqa: BLE001
+        logger.exception("STIX pixel files failed, using spectrogram files")
+        return None
+    # the listed time ranges can be wrong: check the data itself
+    t = np.sort(counts["time"][_in_window(counts["time"], start, end)])
+    if not _covers(t, start, end) or (len(t) > 1 and np.diff(t).max() > timedelta(minutes=2)):
+        return None
+    return counts, sources
+
+
+def _stix_spec_fetch(start, end):
+    """(counts, sources, product) from spectrogram files; pixel files covering
+    part of the window if there are none."""
+    files, product = _stix_query(start, end, "xray-spec"), "spec"
+    if not files:
+        files, product = [r for r in _stix_query(start, end, "xray-cpd") if _full_detector(r)], "pixel"
+    if not files:
+        raise FileNotFoundError("no STIX files on the Data Center for this window")
+    return (*_stix_join(files), product)
 
 
 def _rpw_day_path(day, data_type):
@@ -326,19 +408,31 @@ def toggle_epd_controls(plot_type, sensors):
     )
 
 
-def _get_or_fetch(code, sid, status, start, end):
+def _get_or_fetch(code, sid, status, start, end, stix_kev=(6, 25)):
     """Returns (data, status_entry_or_None). Reuses loaded session data when it
     already covers [start, end]; otherwise downloads and stores the result as
     the instrument's loaded data (status entry returned so the caller can
-    update instrument-status-store)."""
+    update instrument-status-store). stix_kev: (low, high) the STIX data must
+    reach for pixel files to be used."""
     if code == "stix":
         cur = session_store.get(sid, "stix_counts_final") if status.get("stix", {}).get("loaded") else None
-        if cur is not None and _covers(cur["time"], start, end):
+        # which files this page fetched; None = loaded by the user in Import STIX, always kept
+        product = (session_store.get(sid, "stix_meta") or {}).get("auto_product")
+        reusable = cur is not None and _covers(cur["time"], start, end)
+        if reusable and product == "pixel":  # a pixel file may stop below a newly ticked energy range
+            reusable = np.nan_to_num(float(cur["energy_bins"]["e_high"][-1]), nan=np.inf) >= stix_kev[1]
+        if reusable and product != "spec":
             return cur, None
-        counts, sources = _stix_fetch(start, end)
+        pixel = _stix_pixel_fetch(start, end, stix_kev)
+        if pixel:
+            (counts, sources), product = pixel, "pixel"
+        elif reusable:
+            return cur, None
+        else:
+            counts, sources, product = _stix_spec_fetch(start, end)
         session_store.set(sid, "stix_counts_final", counts)
         session_store.set(sid, "sources_stix", sources)
-        session_store.set(sid, "stix_meta", {"bkg_file_enabled": False, "bkg_time_enabled": False, "bkg_poll_function": "mean"})
+        session_store.set(sid, "stix_meta", {"auto_product": product, "bkg_file_enabled": False, "bkg_time_enabled": False, "bkg_poll_function": "mean"})
         return counts, {
             "loaded": True, "min_time": format_dt_input(min(counts["time"])),
             "max_time": format_dt_input(max(counts["time"])), "bkg_enabled": False,
@@ -426,14 +520,45 @@ def auto_bkg(times, values, window=AUTO_BKG_WINDOW):
     return np.nan_to_num(med[i]), np.nan_to_num(std[i])
 
 
+def rpw_bkg_window(psds, start, end):
+    """(t0, t1): the one RPW_BKG_WINDOW-long window used as background for
+    every HFR and TNR channel - the quietest in RPW_BKG_BAND_KHZ. Quiet =
+    lowest mean, over the band's channels of all receivers, of
+    log10(moving median / that channel's lowest median): the log keeps one
+    bright channel from deciding alone. Windows where a receiver has a data
+    gap don't count. The whole plot window if none qualifies."""
+    window = pd.Timedelta(RPW_BKG_WINDOW)
+    grid = pd.date_range(pd.Timestamp(start) + window, end, freq="1min")
+    total, n_channels = np.zeros(len(grid)), 0
+    for psd in psds:
+        f, m = np.asarray(psd["frequency"]), _in_window(psd["time"], start, end)
+        band = (f >= RPW_BKG_BAND_KHZ[0]) & (f <= RPW_BKG_BAND_KHZ[1])
+        if not len(grid) or not m.any() or not band.any():
+            continue
+        v = np.asarray(psd["v"], dtype=float)[band][:, m].T
+        roll = pd.DataFrame(v, index=pd.DatetimeIndex(np.asarray(psd["time"])[m])).sort_index().rolling(window)
+        at = np.clip(roll.median().index.searchsorted(grid, side="right") - 1, 0, None)
+        med, count = roll.median().to_numpy()[at], roll.count().max(axis=1).to_numpy()[at]
+        lo = np.where(med > 0, med, np.inf).min(axis=0)  # L3 flux is 0 where the signal is below the instrument bkg
+        used = np.isfinite(lo)
+        score = np.log10(np.fmax(med[:, used], lo[used]) / lo[used]).sum(axis=1)
+        score[count < 0.5 * np.median(count)] = np.inf
+        total, n_channels = total + score, n_channels + used.sum()
+    if not n_channels or not np.isfinite(total).any():
+        return pd.Timestamp(start), pd.Timestamp(end)
+    t1 = grid[int(np.argmin(total))]
+    return t1 - window, t1
+
+
 def _in_window(times, start, end):
     t = pd.to_datetime(np.asarray(times))
     return np.asarray((t >= start) & (t <= end))
 
 
-def _apply_auto_bkg(code, d, start, end, particle, resample=None):
+def _apply_auto_bkg(code, d, start, end, particle, resample=None, rpw_window=None):
     """Returns (background-subtracted copy for plotting, bkg payload for the
-    bkg figure). The stored/loaded data is never modified."""
+    bkg figure). The stored/loaded data is never modified. rpw_window: from
+    rpw_bkg_window, the same for HFR and TNR."""
     if code == "stix":
         cps = np.asarray(d["counts_per_sec"], dtype=float)
         m = _in_window(d["time"], start, end)
@@ -444,12 +569,14 @@ def _apply_auto_bkg(code, d, start, end, particle, resample=None):
         return {**d, "counts_per_sec": cps - bkg}, payload
     if code in ("hfr", "tnr"):
         v = np.asarray(d["v"], dtype=float)
-        m = _in_window(d["time"], start, end)
-        bkg, std = auto_bkg(np.asarray(d["time"])[m], v[:, m].T, RPW_BKG_WINDOW)
+        quiet = v[:, _in_window(d["time"], *rpw_window)]
+        if not quiet.shape[1]:
+            raise ValueError(f"no RPW-{code.upper()} data in the auto-bkg window")
+        bkg, std = np.nan_to_num(np.nanmedian(quiet, axis=1)), np.nan_to_num(np.nanstd(quiet, axis=1))
         floor = np.nanmin(v[v > 0]) if np.any(v > 0) else 0  # keep the log colour scale valid
         payload = {
             "frequency": d["frequency"], "bkg": bkg[:, None], "bkg_std": std,
-            "polling_function": f"auto {RPW_BKG_WINDOW} median", "type": d.get("type", code), "level": d.get("level", "L3"),
+            "polling_function": f"median {rpw_window[0]:%H:%M}-{rpw_window[1]:%H:%M}", "type": d.get("type", code), "level": d.get("level", "L3"),
         }
         return {**d, "v": np.clip(v - bkg[:, None], floor, None)}, payload
     df, energies = d
@@ -548,7 +675,9 @@ def auto_plot(n_clicks, date_str, time_str, window, selected, order, stix_ranges
                 d, entry, epd_errors = _epd_get_or_fetch(sid, status, start, end, epd_particle, epd_viewings)
                 errors += epd_errors
             else:
-                d, entry = _get_or_fetch(code, sid, status, start, end)
+                bands = [STIX_RANGES[k] for k in STIX_RANGES if k in (stix_ranges or [])]
+                kev = (min(b[0] for b in bands), max(b[1] for b in bands)) if bands else (6, 25)
+                d, entry = _get_or_fetch(code, sid, status, start, end, kev)
         except Exception as exc:  # noqa: BLE001 - one instrument failing shouldn't block the others
             logger.exception("Auto plot fetch failed for %s", code)
             errors.append(f"{LABELS[code]}: {exc}")
@@ -565,6 +694,10 @@ def auto_plot(n_clicks, date_str, time_str, window, selected, order, stix_ranges
                 notes.append(step_electron_note(df.loc[_in_window(df.index, start, end)], suggest_ept="ept" not in d))
         else:
             notes.append(_gap_note(LABELS[code], data[code]["time"], start, end))
+        if code == "stix":
+            product = (session_store.get(sid, "stix_meta") or {}).get("auto_product")
+            if product:
+                notes.append(f"STIX: from {'pixel' if product == 'pixel' else 'spectrogram'} files.")
     notes = [n for n in notes if n]
 
     display = [c for c in (order or DEFAULT_ORDER) if c in data]
@@ -581,14 +714,17 @@ def auto_plot(n_clicks, date_str, time_str, window, selected, order, stix_ranges
         data["tnr"] = tnr
 
     bkg_style, bkg_buttons = {"display": "none"}, []
+    rpw_window = None
     if use_auto_bkg:
+        rpw = [data[c] for c in ("hfr", "tnr") if c in display]
+        rpw_window = rpw_bkg_window(rpw, start, end) if rpw else None
         for code in display:
             if code == "epd":  # per sensor: {sensor: payload}
                 payload = {}
                 for s, d in data["epd"].items():
                     data["epd"][s], payload[s] = _apply_auto_bkg(code, d, start, end, epd_particle, epd_resample)
             else:
-                data[code], payload = _apply_auto_bkg(code, data[code], start, end, epd_particle, epd_resample)
+                data[code], payload = _apply_auto_bkg(code, data[code], start, end, epd_particle, epd_resample, rpw_window)
             session_store.set(sid, f"ap_bkg_{code}", payload)
         groups = [("stix", "STIX"), ("rpw", "RPW (HFR + TNR)"), ("epd", "EPD")]
         avail = {"rpw" if c in ("hfr", "tnr") else c for c in display}
@@ -632,7 +768,8 @@ def auto_plot(n_clicks, date_str, time_str, window, selected, order, stix_ranges
         return nu, nu, str(exc), "danger", True, status_out, nu, nu
 
     if use_auto_bkg:
-        notes = notes + ["Auto-bkg subtracted (moving-median window with the lowest norm)."]
+        notes = notes + ["Auto-bkg subtracted." + (f" RPW background: {rpw_window[0]:%Y-%m-%d %H:%M} - {rpw_window[1]:%H:%M}." if rpw_window else "")]
+    notes = [html.Div(n) for n in notes]
     if errors:
         return fig, notes, "Skipped - " + " | ".join(errors), "warning", True, status_out, bkg_style, bkg_buttons
     return fig, notes, "", "success", False, status_out, bkg_style, bkg_buttons
@@ -688,6 +825,23 @@ if __name__ == "__main__":
     assert bk.tolist() == [120.0, 2.0], bk
     rs = [{"observation_time_range": ["a", "b"], "url": "x_V02_1.fits"}, {"observation_time_range": ["a", "b"], "url": "x_V04_2.fits"}, {"observation_time_range": ["c", "d"], "url": "y_V01_3.fits"}]
     assert [r["url"] for r in latest_versions(rs)] == ["x_V04_2.fits", "y_V01_3.fits"]
+    # RPW bkg: 1 MHz is quiet in minutes 40-60, 10 MHz (outside the band) in 0-20 -> the band decides
+    rt, rs0 = pd.date_range("2024-01-01", periods=61, freq="1min"), datetime(2024, 1, 1)
+    inband = np.where(np.arange(61) < 40, 50.0, 1.0)
+    psd = {"time": rt.to_numpy(), "frequency": np.array([1000.0, 10000.0]), "v": np.vstack([inband, 1e3 * inband[::-1]])}
+    w0, w1 = rpw_bkg_window([psd], rs0, rs0 + timedelta(hours=1))
+    assert w0.minute >= 32 and w1 - w0 == pd.Timedelta(RPW_BKG_WINDOW), (w0, w1)
+    assert rpw_bkg_window([psd], rs0, rs0 + timedelta(minutes=10)) == (rs0, rs0 + timedelta(minutes=10))
+
+    def px(t0, t1, e=(4.0, "Infinity"), mask="0xFFFFFFFF", tb="1"):
+        return {"observation_time_range": [f"2024-01-01T{t0}:00.000", f"2024-01-01T{t1}:00.000"], "energy_range_keV": list(e), "detector_mask": mask, "time_bin": tb}
+
+    day, kev = [datetime(2024, 1, 1, 10), datetime(2024, 1, 1, 11)], (6, 25)
+    p1, p2, fine = px("09:50", "10:35"), px("10:30", "11:10", tb="20"), px("10:30", "11:05")
+    assert pick_pixel_files([p2, fine, p1], *day, kev) == [p1, fine]
+    assert pick_pixel_files([p1, px("10:40", "11:10")], *day, kev) == []  # 5 min gap
+    assert pick_pixel_files([p1, px("10:30", "11:10", e=(4.0, 16.0))], *day, kev) == []  # energies too low
+    assert pick_pixel_files([p1, px("10:30", "11:10", mask="0x200")], *day, kev) == []  # one detector
     j = join_psds([a, b])
     assert j["frequency"].tolist() == [1.0, 2.0] and j["v"].tolist() == [[3, 4, 6], [1, 2, 8]], j
     print("ok")
