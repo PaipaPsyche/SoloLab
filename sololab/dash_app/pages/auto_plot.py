@@ -445,6 +445,7 @@ def _get_or_fetch(code, sid, status, start, end, stix_kev=(6, 25)):
         return counts, {
             "loaded": True, "min_time": format_dt_input(min(counts["time"])),
             "max_time": format_dt_input(max(counts["time"])), "bkg_enabled": False,
+            "file_type": "PIXL" if product == "pixel" else "SPEC",
         }
     if code in ("hfr", "tnr"):
         key = rpw_key(code, "psd_final")

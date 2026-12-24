@@ -18,7 +18,7 @@ from datetime import datetime
 
 from sololab.dash_app.constants import epd_key, rpw_key
 from sololab.dash_app.session_store import session_store
-from sololab.dash_app.utils import format_dt_input
+from sololab.dash_app.utils import format_dt_input, stix_file_type
 
 
 def build_payload(sid):
@@ -108,6 +108,7 @@ def apply_payload(sid, payload):
             "min_time": format_dt_input(min(counts["time"])),
             "max_time": format_dt_input(max(counts["time"])),
             "bkg_enabled": bool(meta.get("bkg_file_enabled")) or bool(meta.get("bkg_time_enabled")),
+            "file_type": stix_file_type((payload.get("sources") or {}).get("stix")),
         }
 
     for data_type, status_key in (("hfr", "rpw_hfr"), ("tnr", "rpw_tnr")):

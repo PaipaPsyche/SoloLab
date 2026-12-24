@@ -329,11 +329,14 @@ def stix_search(n_clicks, date_str, time_str, duration_label, product_types):
         t0, t1 = (datetime.fromisoformat(t) for t in r["observation_time_range"])
         type_label = "PIX" if r["_type"] == "xray-cpd" else "SPEC"
         label = f"{type_label}  {_file_time_label(t0, t1, start.date())}"
-        # The Data Center often has several files for the same window (separate
-        # requests/uploads); number repeats so the entries stay distinguishable.
-        seen[label] = seen.get(label, 0) + 1
-        if seen[label] > 1:
-            label += f"  #{seen[label]}"
+        # The Data Center often has several files for the same window: the UID
+        # tells separate requests apart; number reprocessed versions of one UID.
+        uid = r.get("unique_id")
+        n = seen[label, uid] = seen.get((label, uid), 0) + 1
+        if n > 1:
+            label += f"  #{n}"
+        if uid is not None:
+            label += f"  ({uid})"
         options.append({"label": label, "value": r.get("file_id")})
     return options, None, "", "success", False
 
@@ -574,6 +577,7 @@ def stix_load(n_clicks, bkg_file_enabled, bkg_time_enabled, bkg_start, bkg_end, 
             "max_time": format_dt_input(max(counts["time"])),
             "bkg_enabled": bool(bkg_file_enabled) or bool(bkg_time_enabled),
             "pixel_data": stix_read.is_stix_pixel_file(filename),
+            "file_type": "PIXL" if stix_read.is_stix_pixel_file(filename) else "SPEC",
         }
         return status, "STIX data loaded.", "success", True
     except Exception as exc:  # noqa: BLE001

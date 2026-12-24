@@ -122,7 +122,7 @@ def tempfile_from_bytes(data, filename):
 def status_badge_content(key, info):
     """(label, dbc.Badge color, hover-tooltip text) for one instrument, given
     its instrument-status-store entry. The badge itself shows only the
-    instrument name + red/green; load details (time range, EPD params) are
+    instrument name + red/green; load details (time range, STIX file type, EPD params) are
     surfaced as a hover tooltip instead of inline text."""
     label = INSTRUMENT_LABELS[key]
     if not info or not info.get("loaded"):
@@ -133,7 +133,8 @@ def status_badge_content(key, info):
         names = ", ".join(s.upper() + ("" if s == "step" else f" ({v.get('viewing', 'sun')})") for s, v in sensors.items())
         tooltip = f"Loaded | {info.get('date')} | {names} | {info.get('particle')} | {info.get('resample')}"
     else:
-        tooltip = f"Loaded | {info.get('min_time')} to {info.get('max_time')}"
+        file_type = f"{info['file_type']} | " if info.get("file_type") else ""  # STIX only: PIXL / SPEC
+        tooltip = f"Loaded | {file_type}{info.get('min_time')} to {info.get('max_time')}"
     return label, "success", tooltip
 
 
@@ -257,6 +258,12 @@ def stix_source(filename, file_id=None):
     t0, t1 = (datetime.strptime(t, "%Y%m%dT%H%M%S") for t in (t0, t1))
     kind = "spectrogram" if kind.startswith("spec") else "pixel data"
     return {"label": f"STIX {level} {kind}, {_span(t0, t1)}", "url": url}
+
+
+def stix_file_type(sources):
+    """"PIXL" / "SPEC" for the status badge's tooltip, from stix_source() entries; None if unknown."""
+    label = sources[0]["label"] if sources else ""
+    return "PIXL" if "pixel data" in label else "SPEC" if "spectrogram" in label else None
 
 
 def rpw_source(filename):
