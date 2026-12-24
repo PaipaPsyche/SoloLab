@@ -170,3 +170,58 @@ a:not(.btn):hover {
     background-color: var(--sololab-accent) !important;
     color: #fff !important;
 }
+
+/* --- Data server status, right end of the top bar --- */
+.server-status {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    padding: 0.25rem 0.75rem;
+    border-radius: 1rem;
+    background: rgba(0, 0, 0, 0.45);
+    color: #fff;
+    font-size: 0.8rem;
+}
+
+.server-items {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem 0.9rem;
+}
+
+.server-recheck {
+    display: inline-flex;
+    padding: 0.25rem;
+    border: 0;
+    border-radius: 50%;
+    background: none;
+    color: inherit;
+}
+
+.server-recheck:hover:not(:disabled) { background: rgba(255, 255, 255, 0.2); }
+.server-recheck-spin { animation: server-recheck-spin 1s linear infinite; }
+
+@keyframes server-recheck-spin { to { transform: rotate(360deg); } }
+
+@media (prefers-reduced-motion: reduce) {
+    .server-recheck-spin { animation: none; opacity: 0.5; }
+}
+
+.server-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    cursor: help;
+}
+
+.server-dot {
+    width: 0.65rem;
+    height: 0.65rem;
+    border-radius: 50%;
+}
+
+/* shape as well as colour, so the states don't rely on telling red from green */
+.server-dot-ok { background: #4ade80; }
+.server-dot-slow { background: #fde047; clip-path: polygon(50% 0, 100% 100%, 0 100%); border-radius: 0; }
+.server-dot-down { background: #ff6b6b; border-radius: 0; }
+.server-dot-checking { background: #adb5bd; }

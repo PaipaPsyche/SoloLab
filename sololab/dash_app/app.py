@@ -10,6 +10,7 @@ import itertools
 import logging
 import os
 import threading
+import time
 import uuid
 
 import dash
@@ -17,6 +18,7 @@ import dash_bootstrap_components as dbc
 import diskcache
 from dash import Input, Output, State, callback, dcc, html, DiskcacheManager
 
+from sololab.dash_app import server_status
 from sololab.dash_app.constants import DEFAULT_INSTRUMENT_STATUS, DEFAULT_PLOT_PREFS
 from sololab.dash_app.session_store import session_store
 from sololab.dash_app.utils import status_badge_content
@@ -146,7 +148,19 @@ topbar = dbc.Navbar(
                 ],
                 href="/",
                 className="d-flex align-items-center",
-            )
+            ),
+            html.Div(
+                [
+                    html.Div(id="server-status", className="server-items", role="group", **{"aria-label": "Data server status"}),
+                    html.Button(
+                        html.I(id="server-recheck-icon", className="bi bi-arrow-clockwise"),
+                        id="server-recheck", className="server-recheck", title="Check the servers again",
+                        **{"aria-label": "Check the servers again"},
+                    ),
+                ],
+                className="server-status",
+            ),
+            dcc.Interval(id="server-status-interval", interval=2000),
         ],
         fluid=True,
     ),
@@ -249,6 +263,36 @@ def render_status_badges(status):
         colors.append(color)
         tooltips.append(tooltip)
     return labels + colors + tooltips
+
+
+SERVER_STATE_TEXT = {"ok": "OK", "slow": "Slow", "down": "Unavailable", "checking": "Checking..."}
+
+
+@callback(
+    Output("server-status", "children"),
+    Output("server-status-interval", "interval"),
+    Output("server-recheck", "disabled"),
+    Output("server-recheck-icon", "className"),
+    Input("server-status-interval", "n_intervals"),
+    Input("server-recheck", "n_clicks"),
+)
+def render_server_status(_n, _clicks):
+    results, checked_at, running = server_status.snapshot(force=dash.ctx.triggered_id == "server-recheck")
+    items = []
+    for key, (label, role, *_) in server_status.SERVERS.items():
+        state, detail = results.get(key, ("checking", ""))
+        tip = f"{role}\n{SERVER_STATE_TEXT[state]}" + (f": {detail}" if detail else "")
+        if checked_at:
+            tip += f"\nChecked {max(0, time.time() - checked_at) / 60:.0f} min ago"
+        items.append(
+            html.Span(
+                [html.Span(className=f"server-dot server-dot-{state}"), label,
+                 html.Span(f": {SERVER_STATE_TEXT[state]}", className="visually-hidden")],
+                title=tip, className="server-item",
+            )
+        )
+    # poll quickly only while a check is in progress
+    return items, 2000 if running else 60000, running, "bi bi-arrow-clockwise" + (" server-recheck-spin" if running else "")
 
 
 if __name__ == "__main__":
