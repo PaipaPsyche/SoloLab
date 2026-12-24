@@ -33,7 +33,7 @@ from sololab.dash_app.constants import (
     epd_key,
 )
 from sololab.dash_app.session_store import session_store
-from sololab.dash_app.utils import epd_sources, format_dt_input, load_epd, parse_dt_input, step_electron_note
+from sololab.dash_app.utils import epd_sources, format_dt_input, load_epd, parse_dt_input, run_parallel, step_electron_note
 from sololab.values import get_poll_func
 
 logger = logging.getLogger(__name__)
@@ -239,13 +239,12 @@ def epd_download(n_clicks, date_str, sensors, viewing_ept, viewing_het, sid):
     if not wanted:
         return True, True, True, "Select at least one sensor.", "warning", True
     got, notes, errors = {}, [], []
-    for s in wanted:
-        try:
-            df_protons, df_electrons, energies = load_epd(s, viewing[s], date_str, date_str, EPD_CACHE_DIR)
-        except Exception as exc:  # noqa: BLE001 - one sensor failing shouldn't drop the others
-            logger.exception("EPD-%s download failed", s)
-            errors.append(f"EPD-{s.upper()}: {exc}")
+    for s, res in zip(wanted, run_parallel(lambda s: load_epd(s, viewing[s], date_str, date_str, EPD_CACHE_DIR), wanted)):
+        if isinstance(res, Exception):  # one sensor failing shouldn't drop the others
+            logger.error("EPD-%s download failed", s, exc_info=res)
+            errors.append(f"EPD-{s.upper()}: {res}")
             continue
+        df_protons, df_electrons, energies = res
         session_store.set(sid, epd_key(s, "protons_df"), df_protons)
         session_store.set(sid, epd_key(s, "electrons_df"), df_electrons)
         session_store.set(sid, epd_key(s, "energies"), energies)

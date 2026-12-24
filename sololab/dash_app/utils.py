@@ -4,13 +4,17 @@ ranges, RPW frequencies and EPD channels in pages/plot_prefs.py).
 """
 import base64
 import contextlib
+import glob
 import os
 import re
 import shutil
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 import dash_bootstrap_components as dbc
+import diskcache
 import numpy as np
 import pandas as pd
 from dash import Input, Output, State, callback, dash_table, html
@@ -22,6 +26,27 @@ from sololab.values import std_date_fmt
 # All datetime text inputs in the Dash app (bkg start/end, combined-plot
 # date range) use this plain, unambiguous format.
 DT_INPUT_FMT = "%Y-%m-%d %H:%M:%S"
+
+
+# Downloads running at once, over all users of this process: enough to stop
+# instruments waiting for each other, few enough to go easy on SOAR.
+MAX_DOWNLOADS = 4
+download_slots = threading.BoundedSemaphore(MAX_DOWNLOADS)
+
+
+def run_parallel(fn, items):
+    """[fn(x) for x in items] in threads, in the same order. An item that fails
+    gives its exception instead of a result, so it doesn't drop the others.
+    Only for waiting on servers: hold `download_slots` around the download
+    itself, never around a nested run_parallel (that could deadlock)."""
+    def call(x):
+        try:
+            return fn(x)
+        except Exception as exc:  # noqa: BLE001 - handed to the caller
+            return exc
+
+    with ThreadPoolExecutor(MAX_DOWNLOADS) as pool:
+        return list(pool.map(call, items))
 
 
 def parse_dt_input(value):
@@ -272,7 +297,6 @@ def epd_sources(first_day, last_day, viewing="sun", sensor="ept"):
 def _epd_cdaweb_fill_cache(sensor, viewing, days, cache_dir):
     """Fallback when SOAR is unreachable: CDAWeb mirrors the same EPD L2 CDFs
     (lower-case names); save them under SOAR's names so epd_load finds them."""
-    import glob
     import urllib.request
 
     folder = os.path.join(cache_dir, "l2", "epd", sensor)
@@ -292,7 +316,44 @@ def _epd_cdaweb_fill_cache(sensor, viewing, days, cache_dir):
         os.replace(dest + ".part", dest)
 
 
+STEP_CACHE_SECONDS = 7 * 86400  # a hit doesn't ask SOAR for a newer file version; this bounds how long
+
+
+def _step_cache_key(first_day, last_day, cache_dir):
+    """Identifies the STEP files behind these days (name + size) and the code
+    that reads them. None if a day has no file: it may be published later, so
+    that result must not be kept."""
+    import solo_epd_loader
+
+    files = []
+    for day in _epd_days(first_day, last_day):
+        name = f"solo_L2_epd-{_epd_product('step', None, day)}_{day:%Y%m%d}_V*.cdf"
+        hits = sorted(glob.glob(os.path.join(cache_dir, "l2", "epd", "step", name)))
+        if not hits:
+            return None
+        files.append((os.path.basename(hits[-1]), os.path.getsize(hits[-1])))
+    # the leading number: raise it when _read_epd's STEP output changes
+    return (1, getattr(solo_epd_loader, "__version__", ""), pd.__version__, *files)
+
+
 def load_epd(sensor, viewing, first_day, last_day, cache_dir):
+    """_read_epd, keeping STEP's result on disk: reading one STEP day takes ~8 s
+    (EPT/HET: under 1 s), nearly all of it cdflib unpacking the file twice."""
+    if sensor != "step":
+        return _read_epd(sensor, viewing, first_day, last_day, cache_dir)
+    # diskcache drops the least recently stored results above its default 1 GB
+    with diskcache.Cache(os.path.join(cache_dir, "step_processed")) as cache:
+        key = _step_cache_key(first_day, last_day, cache_dir)
+        out = cache.get(key) if key else None
+        if out is None:
+            out = _read_epd(sensor, viewing, first_day, last_day, cache_dir)
+            key = _step_cache_key(first_day, last_day, cache_dir)  # the files are there now
+            if key:
+                cache.set(key, out, expire=STEP_CACHE_SECONDS)
+    return out
+
+
+def _read_epd(sensor, viewing, first_day, last_day, cache_dir):
     """solo_epd_loader for any supported sensor -> (df_ions, df_electrons, energies),
     always in EPT's shape: ("Ion_Flux", "Ion_Flux_<i>") / ("Electron_Flux", ...)
     columns and Ion_/Electron_Bins_* energies. HET's protons ("H_*") and STEP's
@@ -306,11 +367,12 @@ def load_epd(sensor, viewing, first_day, last_day, cache_dir):
         kw["only_averages"] = True
     else:
         kw["viewing"] = viewing
-    try:
-        out = epd_load(autodownload=True, **kw)
-    except OSError:  # SOAR unreachable (URLError / connection reset are OSErrors)
-        _epd_cdaweb_fill_cache(sensor, viewing, days, cache_dir)
-        out = epd_load(autodownload=False, **kw)
+    with download_slots:  # epd_load downloads and reads in one call
+        try:
+            out = epd_load(autodownload=True, **kw)
+        except OSError:  # SOAR unreachable (URLError / connection reset are OSErrors)
+            _epd_cdaweb_fill_cache(sensor, viewing, days, cache_dir)
+            out = epd_load(autodownload=False, **kw)
 
     where = f"{days[0]:%Y-%m-%d}" + (f" to {days[-1]:%Y-%m-%d}" if len(days) > 1 else "")
     if sensor == "step":

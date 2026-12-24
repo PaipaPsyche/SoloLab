@@ -29,7 +29,7 @@ from sololab.dash_app.constants import (
     EPD_CACHE_DIR, EPD_OVERLAP_OPTIONS, EPD_PARTICLE_OPTIONS, EPD_PLOT_TYPE_OPTIONS, EPD_RESAMPLE_OPTIONS, EPD_SENSOR_HELP, EPD_SENSOR_OPTIONS, EPD_VIEWING_OPTIONS, epd_key, rpw_key,
 )
 from sololab.dash_app.session_store import session_store
-from sololab.dash_app.utils import epd_sources, format_dt_input, load_epd, order_rows, register_sources_modal, rpw_source, stix_source, step_electron_note, title_with_sources
+from sololab.dash_app.utils import download_slots, epd_sources, format_dt_input, load_epd, order_rows, register_sources_modal, rpw_source, run_parallel, stix_source, step_electron_note, title_with_sources
 
 logger = logging.getLogger(__name__)
 
@@ -299,9 +299,14 @@ def align_energy_bins(counts):
 
 def _stix_join(files):
     """Download + read these Data Center files -> (joined counts, sources)."""
+    def download(r):
+        with download_slots:
+            return stix_read.stix_download_file(r["file_id"], STIX_CACHE_DIR)
+
     counts, sources = [], []
-    for r in files:
-        path = stix_read.stix_download_file(r["file_id"], STIX_CACHE_DIR)
+    for r, path in zip(files, run_parallel(download, files)):
+        if isinstance(path, Exception):
+            raise path
         counts.append(stix_read.stix_create_counts(path))
         sources.append(stix_source(os.path.basename(path), r["file_id"]))
     joined = counts[0] if len(counts) == 1 else stix_read.stix_combine_counts(align_energy_bins(counts), force=True)
@@ -348,7 +353,10 @@ def _stix_spec_fetch(start, end):
 def _rpw_day_path(day, data_type):
     folder = os.path.join(RPW_CACHE_DIR, data_type)
     hits = glob.glob(os.path.join(folder, f"*{data_type}*{day:%Y%m%d}*.cdf"))
-    return hits[0] if hits else rpw_read.rpw_download_file(day, data_type, folder)
+    if hits:
+        return hits[0]
+    with download_slots:
+        return rpw_read.rpw_download_file(day, data_type, folder)
 
 
 def join_psds(psds):
@@ -370,13 +378,14 @@ def _rpw_fetch(start, end, data_type):
     last = (end - timedelta(microseconds=1)).date()
     days = [start.date() + timedelta(days=k) for k in range((last - start.date()).days + 1)]
     psds, missing, sources = [], [], []
-    for day in days:
-        try:
-            path = _rpw_day_path(day, data_type)
-            psds.append(rpw_read.rpw_create_PSD(rpw_read.rpw_get_data(path), which_freqs="non_zero"))
-            sources.append(rpw_source(os.path.basename(path)))
-        except FileNotFoundError:
+    for day, path in zip(days, run_parallel(lambda day: _rpw_day_path(day, data_type), days)):
+        if isinstance(path, FileNotFoundError):
             missing.append(f"{day}")
+            continue
+        if isinstance(path, Exception):
+            raise path
+        psds.append(rpw_read.rpw_create_PSD(rpw_read.rpw_get_data(path), which_freqs="non_zero"))
+        sources.append(rpw_source(os.path.basename(path)))
     if not psds:
         raise FileNotFoundError(f"no RPW-{data_type.upper()} L3 files on SOAR or CDAWeb for {', '.join(missing)}")
     return join_psds(psds), sources
@@ -463,18 +472,23 @@ def _epd_get_or_fetch(sid, status, start, end, particle, viewings):
     meta = session_store.get(sid, "epd_meta") or {}
     loaded = meta.get("sensors", {}) if status.get("epd", {}).get("loaded") and meta.get("particle") == particle else {}
     last = end - timedelta(microseconds=1)
-    out, errors, fetched = {}, [], False
+    reused = {}
     for s, v in viewings.items():
         cur = session_store.get(sid, epd_key(s, final)) if loaded.get(s, {}).get("viewing", "sun") == v and s in loaded else None
         if cur is not None and _covers(cur.index, start, end):
-            out[s] = (cur, session_store.get(sid, epd_key(s, "energies")))
+            reused[s] = (cur, session_store.get(sid, epd_key(s, "energies")))
+    need = [s for s in viewings if s not in reused]
+    results = dict(zip(need, run_parallel(lambda s: load_epd(s, viewings[s], start, last, EPD_CACHE_DIR), need)))
+    out, errors, fetched = {}, [], False
+    for s in viewings:
+        if s in reused:
+            out[s] = reused[s]
             continue
-        try:
-            df_p, df_e, energies = load_epd(s, v, start, last, EPD_CACHE_DIR)
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("Auto plot EPD-%s fetch failed", s)
-            errors.append(f"EPD-{s.upper()}: {exc}")
+        if isinstance(results[s], Exception):
+            logger.error("Auto plot EPD-%s fetch failed", s, exc_info=results[s])
+            errors.append(f"EPD-{s.upper()}: {results[s]}")
             continue
+        df_p, df_e, energies = results[s]
         for name, val in (("protons_df", df_p), ("electrons_df", df_e), ("energies", energies)):
             session_store.set(sid, epd_key(s, name), val)
         session_store.set(sid, epd_key(s, final), df_e if particle == "Electron" else df_p)
@@ -669,19 +683,21 @@ def auto_plot(n_clicks, date_str, time_str, window, selected, order, stix_ranges
     status = dict(status or {})
     status_changed = False
     data, notes, errors = {}, [], []
-    for code in selected:
-        try:
-            if code == "epd":
-                d, entry, epd_errors = _epd_get_or_fetch(sid, status, start, end, epd_particle, epd_viewings)
-                errors += epd_errors
-            else:
-                bands = [STIX_RANGES[k] for k in STIX_RANGES if k in (stix_ranges or [])]
-                kev = (min(b[0] for b in bands), max(b[1] for b in bands)) if bands else (6, 25)
-                d, entry = _get_or_fetch(code, sid, status, start, end, kev)
-        except Exception as exc:  # noqa: BLE001 - one instrument failing shouldn't block the others
-            logger.exception("Auto plot fetch failed for %s", code)
-            errors.append(f"{LABELS[code]}: {exc}")
+    bands = [STIX_RANGES[k] for k in STIX_RANGES if k in (stix_ranges or [])]
+    kev = (min(b[0] for b in bands), max(b[1] for b in bands)) if bands else (6, 25)
+
+    def fetch(code):
+        if code == "epd":
+            return _epd_get_or_fetch(sid, status, start, end, epd_particle, epd_viewings)
+        return (*_get_or_fetch(code, sid, status, start, end, kev), [])
+
+    for code, res in zip(selected, run_parallel(fetch, selected)):
+        if isinstance(res, Exception):  # one instrument failing shouldn't block the others
+            logger.error("Auto plot fetch failed for %s", code, exc_info=res)
+            errors.append(f"{LABELS[code]}: {res}")
             continue
+        d, entry, epd_errors = res
+        errors += epd_errors
         data[code] = d
         if entry:
             status["stix" if code == "stix" else "epd" if code == "epd" else f"rpw_{code}"] = entry
@@ -842,6 +858,41 @@ if __name__ == "__main__":
     assert pick_pixel_files([p1, px("10:40", "11:10")], *day, kev) == []  # 5 min gap
     assert pick_pixel_files([p1, px("10:30", "11:10", e=(4.0, 16.0))], *day, kev) == []  # energies too low
     assert pick_pixel_files([p1, px("10:30", "11:10", mask="0x200")], *day, kev) == []  # one detector
+    # run_parallel: keeps order, a failure stays in its place, nested use respects the download cap
+    import threading
+    import time
+
+    active, peak, lock = [0], [0], threading.Lock()
+
+    def leaf(x):
+        with download_slots:
+            with lock:
+                active[0] += 1
+                peak[0] = max(peak[0], active[0])
+            time.sleep(0.02 * (5 - x))
+            with lock:
+                active[0] -= 1
+        if x == 2:
+            raise FileNotFoundError("two")
+        return x
+
+    for r in run_parallel(lambda _: run_parallel(leaf, range(5)), range(4)):
+        assert r[:2] + r[3:] == [0, 1, 3, 4] and isinstance(r[2], FileNotFoundError), r
+    assert peak[0] == 4, peak
+    # STEP cache: read once, again for a new file version, never kept while a day is missing
+    import tempfile
+
+    from sololab.dash_app import utils
+
+    reads, d1, d2 = [], datetime(2024, 1, 1), datetime(2024, 1, 2)
+    utils._read_epd = lambda *a: reads.append(a) or len(reads)
+    with tempfile.TemporaryDirectory() as tmp:
+        step_dir = os.path.join(tmp, "l2", "epd", "step")
+        os.makedirs(step_dir)
+        for version, expected in (("V01", 1), ("V02", 2)):
+            open(os.path.join(step_dir, f"solo_L2_epd-step-main_20240101_{version}.cdf"), "w").close()
+            assert [load_epd("step", "sun", d1, d1, tmp) for _ in range(2)] == [expected] * 2
+        assert [load_epd("step", "sun", d1, d2, tmp) for _ in range(2)] == [3, 4]
     j = join_psds([a, b])
     assert j["frequency"].tolist() == [1.0, 2.0] and j["v"].tolist() == [[3, 4, 6], [1, 2, 8]], j
     print("ok")
